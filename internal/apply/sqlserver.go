@@ -96,6 +96,34 @@ func (sqlServerDriver) Open(dsn string) (*sql.DB, error) {
 	return sql.OpenDB(mssql.NewConnectorConfig(cfg)), nil
 }
 
+func (sqlServerDriver) OpenQueries(dsn string) (*sql.DB, error) {
+	cfg, err := sqlServerTarget(dsn)
+	if err != nil {
+		return nil, err
+	}
+	// The query encoder converts uniqueidentifier bytes from the wire order
+	// itself; a DSN asking the driver to do it too would convert them twice.
+	cfg.Encoding.GuidConversion = false
+	return sql.OpenDB(mssql.NewConnectorConfig(cfg)), nil
+}
+
+// QueryTx refuses a batch that could write (guardTSQL), then begins a
+// transaction the caller rolls back.
+func (sqlServerDriver) QueryTx(ctx context.Context, db *sql.DB, statement string, parse bool) (*sql.Tx, error) {
+	if err := guardTSQL(statement, parse); err != nil {
+		return nil, err
+	}
+	return db.BeginTx(ctx, nil)
+}
+
+// ParseQuery compiles the batch under SET NOEXEC ON, which executes nothing.
+// The setting shares the statement's first line, so the line numbers the
+// server reports are the statement's own.
+func (sqlServerDriver) ParseQuery(ctx context.Context, tx *sql.Tx, statement string, args []any) error {
+	_, err := tx.ExecContext(ctx, "SET NOEXEC ON; "+statement+"\nSET NOEXEC OFF;", args...)
+	return err
+}
+
 func (sqlServerDriver) DeriveDSN(baseDSN, databaseName string) (string, error) {
 	if databaseName == "" {
 		return "", errors.New("empty database name")

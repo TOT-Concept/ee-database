@@ -15,9 +15,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/TOT-Concept/ee-database/internal/apply"
 	"github.com/TOT-Concept/ee-database/internal/auth"
+	"github.com/TOT-Concept/ee-database/internal/framing"
+	"github.com/TOT-Concept/ee-database/internal/query"
 )
 
 // stubDriver stands in for a database type: it records the script Bootstrap
@@ -175,4 +180,98 @@ type cancellingDriver struct {
 func (d *cancellingDriver) Snapshot(ctx context.Context, db *sql.DB, script string) error {
 	d.cancel()
 	return d.stubDriver.Snapshot(ctx, db, script)
+}
+
+// Query frames are answered while a window holds the pump — here a
+// re-bootstrap that only returns once the answer arrived — and a frame type
+// this release does not know is skipped without dropping the connection. The
+// hello announces the --queries mode.
+func TestPumpAnswersQueriesWhileAWindowApplies(t *testing.T) {
+	release := make(chan struct{})
+	serverDone := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer ws.CloseNow()
+		serverDone <- func() error {
+			ctx := r.Context()
+			_, hello, err := ws.Read(ctx)
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(hello), `"capabilities":{"queries":"off"}`) {
+				return errors.New("hello without the queries capability: " + string(hello))
+			}
+			for _, frame := range []string{
+				`{"type":"batch","deltas":[],"has_more":false,"snapshot_required":true}`,
+				`{"type":"mystery"}`,
+				`{"type":"query","id":"q-1","sql":"SELECT 1","params":[],"mode":"read","max_rows":10,"timeout_ms":1000}`,
+			} {
+				if err := ws.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+					return err
+				}
+			}
+			_, answer, err := ws.Read(ctx)
+			if err != nil {
+				return err
+			}
+			close(release) // the window was still applying when the answer came
+			want := `{"type":"query_error","id":"q-1","message":"queries are turned off on this client (--queries=off)"}`
+			if string(answer) != want {
+				return errors.New("answer " + string(answer))
+			}
+			return ws.Close(websocket.StatusNormalClosure, "done")
+		}()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), "access",
+		framing.Capabilities{Queries: string(query.Off)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, err := query.New(nil, "", query.Off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer
+	var logMu sync.Mutex
+	rebootstrap := func(ctx context.Context) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	err = Pump(ctx, conn, nil, log.New(&lockedWriter{w: &logged, mu: &logMu}, "", 0), rebootstrap, false,
+		Options{Queries: queries, Verbose: true})
+	if err == nil || ctx.Err() != nil {
+		t.Fatalf("Pump = %v (ctx %v), want the closed connection", err, ctx.Err())
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if !strings.Contains(logged.String(), `ignoring a "mystery" frame this release does not know`) {
+		t.Errorf("log = %q", logged.String())
+	}
+}
+
+// lockedWriter lets the pump's goroutines share one test log.
+type lockedWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

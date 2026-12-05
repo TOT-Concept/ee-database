@@ -3,7 +3,7 @@
 // Subcommands:
 //
 //	ee-database pair --server URL [refresh-token]
-//	ee-database run [--database NAME|ID | --all] [--dsn DSN] [--save-dsn] [--skip-bootstrap] [--create-missing] [--verbose]
+//	ee-database run [--database NAME|ID | --all] [--dsn DSN] [--save-dsn] [--skip-bootstrap] [--create-missing] [--queries MODE] [--verbose]
 //	ee-database status [--database NAME|ID]
 //	ee-database disconnect [--database NAME|ID]
 //	ee-database version
@@ -39,6 +39,7 @@ import (
 	"github.com/TOT-Concept/ee-database/internal/auth"
 	"github.com/TOT-Concept/ee-database/internal/config"
 	"github.com/TOT-Concept/ee-database/internal/framing"
+	"github.com/TOT-Concept/ee-database/internal/query"
 	eesync "github.com/TOT-Concept/ee-database/internal/sync"
 )
 
@@ -140,6 +141,17 @@ Run flags:
                      DDL) and how long it took; 'host run' takes it too.
                      Without it each applied window still reports its
                      per-table shape on one line.
+  --queries MODE     What the Entity Enricher interface may do with this
+                     replica (default write); 'host run' takes it too:
+                       off    answer no query
+                       read   run the server's queries; offer no write feature
+                       write  run them, and the interface may offer write
+                              features (those arrive as ordinary deltas)
+                     A query is read-only in every mode. PostgreSQL runs it in
+                     a read-only transaction; SQL Server has none, so a query
+                     naming a statement that writes (INSERT, EXEC, …) is
+                     refused before it runs, and its transaction is always
+                     rolled back.
 
 Environment:
   EE_DATABASE_DSN    DSN fallback when --dsn is not given (single-database runs)
@@ -697,6 +709,9 @@ type target struct {
 	limitsShown string
 	// verbose adds the per-delta write shape and timing to this target's log.
 	verbose bool
+	// queries is the --queries mode, announced in the hello and applied to
+	// the server's query frames.
+	queries query.Mode
 	// saveDSN stores dsn in the profile once the target answers, so a DSN
 	// that does not connect is never kept.
 	saveDSN bool
@@ -706,13 +721,15 @@ type target struct {
 
 // newTarget resolves the profile's dialect to its driver; a dialect this
 // release cannot serve stops here, before anything is opened.
-func newTarget(key string, cfg *config.Config, refresh, dsn string, verbose bool) (*target, error) {
+func newTarget(key string, cfg *config.Config, refresh, dsn string, verbose bool,
+	queries query.Mode) (*target, error) {
 	driver, err := apply.For(cfg.Dialect)
 	if err != nil {
 		return nil, err
 	}
 	return &target{
 		key: key, cfg: cfg, refresh: refresh, dsn: dsn, driver: driver, verbose: verbose,
+		queries: queries,
 	}, nil
 }
 
@@ -728,7 +745,13 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 	database := fs.String("database", "", "Pairing to run (name or id)")
 	all := fs.Bool("all", false, "Run every paired database concurrently")
 	verbose := fs.Bool("verbose", false, "Log each delta's write shape and timing")
+	queriesFlag := fs.String("queries", string(query.Write), "Server queries on the replica: off, read or write")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	queries, err := query.ParseMode(*queriesFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "run: --queries: %v\n", err)
 		return 2
 	}
 	if *adminDSN != "" && !*createMissing {
@@ -764,7 +787,7 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 				fmt.Fprintf(stderr, "run: %s: %v\n", p.Label(), err)
 				return 1
 			}
-			t, err := newTarget(p.Key, p.Config, refresh, dsn, *verbose)
+			t, err := newTarget(p.Key, p.Config, refresh, dsn, *verbose, queries)
 			if err != nil {
 				fmt.Fprintf(stderr, "run: %s: %v\n", p.Label(), err)
 				return 1
@@ -794,7 +817,7 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 		if dsn == "" {
 			dsn = config.LoadProfileDSN(p.Key)
 		}
-		t, err := newTarget(p.Key, p.Config, refresh, dsn, *verbose)
+		t, err := newTarget(p.Key, p.Config, refresh, dsn, *verbose, queries)
 		if err != nil {
 			fmt.Fprintf(stderr, "run: %s: %v\n", p.Label(), err)
 			return 1
@@ -1035,7 +1058,15 @@ func connectAndPump(
 		}
 	}
 
-	conn, err := eesync.Dial(ctx, authClient.WSURL(), access.AccessToken)
+	queries, err := query.New(t.driver, t.dsn, t.queries)
+	if err != nil {
+		return false, err
+	}
+	defer queries.Close()
+	opts.Queries = queries
+
+	conn, err := eesync.Dial(ctx, authClient.WSURL(), access.AccessToken,
+		framing.Capabilities{Queries: string(t.queries)})
 	if err != nil {
 		return false, err
 	}

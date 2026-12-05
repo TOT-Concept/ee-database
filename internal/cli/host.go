@@ -5,7 +5,7 @@ package cli
 // automatically.
 //
 //	ee-database host pair --server URL --dsn BASE_DSN [--admin-dsn DSN] [--skip-preflight] <token>
-//	ee-database host run [--server URL]
+//	ee-database host run [--server URL] [--queries MODE] [--verbose]
 //	ee-database host status
 //	ee-database host disconnect [--server URL]
 //
@@ -37,6 +37,7 @@ import (
 	"github.com/TOT-Concept/ee-database/internal/auth"
 	"github.com/TOT-Concept/ee-database/internal/config"
 	"github.com/TOT-Concept/ee-database/internal/framing"
+	"github.com/TOT-Concept/ee-database/internal/query"
 	eesync "github.com/TOT-Concept/ee-database/internal/sync"
 )
 
@@ -69,7 +70,7 @@ func printHostHelp(w io.Writer) {
 
 Usage:
   ee-database host pair --server URL --dsn BASE_DSN [flags] <token>
-  ee-database host run [--server URL]
+  ee-database host run [--server URL] [--queries MODE] [--verbose]
                                 Connect the control plane(s) and sync every assigned
                                 database. One pairing per server may exist; without
                                 --server every pairing runs.
@@ -95,6 +96,13 @@ Pair flags:
                      base DSN's login), used only when creating databases; never
                      stored server-side.
   --skip-preflight   Pair even when the provisioning-rights check fails.
+
+Run flags:
+  --server URL       Run only the pairing with this server.
+  --queries MODE     What the interface may do with the replicas: off, read or
+                     write (default). A query is read-only in every mode; see
+                     'ee-database help' for what each mode means.
+  --verbose          Log every delta's write shape and timing.
 
 The token comes from the Sync hosts dialog (Database Sync page → "Sync hosts"
 toolbar button) → Add host — and is shown once.
@@ -307,7 +315,13 @@ func cmdHostRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int
 	fs.SetOutput(stderr)
 	server := fs.String("server", "", "Only run the pairing with this server URL")
 	verbose := fs.Bool("verbose", false, "Log each delta's write shape and timing")
+	queriesFlag := fs.String("queries", string(query.Write), "Server queries on the replicas: off, read or write")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	queries, err := query.ParseMode(*queriesFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "host run: --queries: %v\n", err)
 		return 2
 	}
 	var pairings []*config.HostPairing
@@ -357,7 +371,7 @@ func cmdHostRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int
 		go func(p *config.HostPairing) {
 			defer wg.Done()
 			defer unlock()
-			code := runHostPairing(ctx, p, prefix, stdout, hostLogger, *verbose)
+			code := runHostPairing(ctx, p, prefix, stdout, hostLogger, *verbose, queries)
 			exitMu.Lock()
 			if code > exit {
 				exit = code
@@ -376,7 +390,7 @@ func cmdHostRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int
 // runHostPairing runs one server's control-plane loop until cancel or a
 // permanent error. Other pairings keep running either way.
 func runHostPairing(ctx context.Context, pairing *config.HostPairing,
-	prefix string, stdout io.Writer, logger *log.Logger, verbose bool) int {
+	prefix string, stdout io.Writer, logger *log.Logger, verbose bool, queries query.Mode) int {
 	cfg := pairing.Config
 	driver, err := apply.For(cfg.Dialect)
 	if err != nil {
@@ -403,6 +417,7 @@ func runHostPairing(ctx context.Context, pairing *config.HostPairing,
 		logPrefix: prefix,
 		stdout:    stdout,
 		verbose:   verbose,
+		queries:   queries,
 		children:  make(map[string]*managedChild),
 		wake:      make(chan struct{}, 1),
 	}
@@ -446,7 +461,8 @@ type hostRunner struct {
 	logger    *log.Logger
 	logPrefix string // "[slug] " when several pairings run in one process
 	stdout    io.Writer
-	verbose   bool // --verbose, handed to every managed child's apply log
+	verbose   bool       // --verbose, handed to every managed child's apply log
+	queries   query.Mode // --queries, handed to every managed child
 
 	mu       sync.Mutex
 	children map[string]*managedChild
@@ -728,7 +744,7 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 
 	t := &target{
 		key: reg.DatabaseID, cfg: cfgP, refresh: refreshP, dsn: dsn, driver: r.driver,
-		verbose: r.verbose,
+		verbose: r.verbose, queries: r.queries,
 	}
 	t.preflight = r.driver.Preflight(r.ctx, dsn, db)
 	fmt.Fprintf(r.stdout, "%sPreflight %s: %s\n", r.logPrefix, targetLabel(t), preflightSummary(t.preflight, true))

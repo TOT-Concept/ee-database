@@ -37,9 +37,68 @@ func TestDecodeNullableDeltaFields(t *testing.T) {
 	}
 }
 
+// A frame type this release does not know is handed back as Unknown, never
+// as an error: a newer server must not make the client reconnect in a loop.
 func TestDecodeUnknownType(t *testing.T) {
-	if _, err := Decode([]byte(`{"type":"mystery"}`)); err == nil {
-		t.Fatal("expected error for unknown frame type")
+	frame, err := Decode([]byte(`{"type":"mystery","payload":{"x":1}}`))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if frame != (Unknown{Type: "mystery"}) {
+		t.Fatalf("frame = %#v", frame)
+	}
+	if _, err := Decode([]byte(`not json`)); err == nil {
+		t.Fatal("a frame that is not JSON must still fail")
+	}
+}
+
+// A query keeps its integer parameters exact: numbers decode as json.Number.
+func TestDecodeQueryAndCancel(t *testing.T) {
+	raw := []byte(`{"type":"query","id":"q-1","sql":"SELECT * FROM t WHERE a = $1 AND b = $2",` +
+		`"params":[9007199254740993,"x",null,true,1.5],"mode":"read","max_rows":10000,"timeout_ms":30000}`)
+	frame, err := Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	q, ok := frame.(Query)
+	if !ok || q.ID != "q-1" || q.Mode != "read" || q.MaxRows != 10000 || q.TimeoutMS != 30000 {
+		t.Fatalf("query = %#v", frame)
+	}
+	if n, ok := q.Params[0].(json.Number); !ok || n.String() != "9007199254740993" {
+		t.Errorf("params[0] = %#v, want the exact json.Number", q.Params[0])
+	}
+	if q.Params[1] != "x" || q.Params[2] != nil || q.Params[3] != true || q.Params[4] != json.Number("1.5") {
+		t.Errorf("params = %#v", q.Params)
+	}
+	frame, err = Decode([]byte(`{"type":"cancel","id":"q-1"}`))
+	if err != nil || frame != (Cancel{Type: "cancel", ID: "q-1"}) {
+		t.Fatalf("cancel = %#v, %v", frame, err)
+	}
+}
+
+// The client's query frames, as the server reads them.
+func TestQueryFramesWire(t *testing.T) {
+	for _, tc := range []struct {
+		frame any
+		want  string
+	}{
+		{Hello{Type: "hello", Version: "1", Agent: "ee-database/1.8.0", Capabilities: Capabilities{Queries: "write"}},
+			`{"type":"hello","version":"1","agent":"ee-database/1.8.0","capabilities":{"queries":"write"}}`},
+		{QueryColumns{Type: "query_columns", ID: "q", Columns: []QueryColumn{{Name: "id", Type: "int8"}}},
+			`{"type":"query_columns","id":"q","columns":[{"name":"id","type":"int8"}]}`},
+		{QueryColumns{Type: "query_columns", ID: "q", Columns: []QueryColumn{}},
+			`{"type":"query_columns","id":"q","columns":[]}`},
+		{QueryRows{Type: "query_rows", ID: "q", Rows: []json.RawMessage{json.RawMessage(`[1,"a",null]`)}},
+			`{"type":"query_rows","id":"q","rows":[[1,"a",null]]}`},
+		{QueryEnd{Type: "query_end", ID: "q", RowCount: 1, ElapsedMS: 12},
+			`{"type":"query_end","id":"q","row_count":1,"truncated":false,"elapsed_ms":12}`},
+		{QueryError{Type: "query_error", ID: "q", Message: "cancelled"},
+			`{"type":"query_error","id":"q","message":"cancelled"}`},
+	} {
+		raw, err := json.Marshal(tc.frame)
+		if err != nil || string(raw) != tc.want {
+			t.Errorf("got %s (%v), want %s", raw, err, tc.want)
+		}
 	}
 }
 

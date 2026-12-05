@@ -23,6 +23,7 @@ import (
 	"github.com/TOT-Concept/ee-database/internal/auth"
 	"github.com/TOT-Concept/ee-database/internal/config"
 	"github.com/TOT-Concept/ee-database/internal/framing"
+	"github.com/TOT-Concept/ee-database/internal/query"
 	eesync "github.com/TOT-Concept/ee-database/internal/sync"
 )
 
@@ -133,13 +134,35 @@ func TestDescribeProfileNamesTheDialect(t *testing.T) {
 }
 
 func TestNewTargetRefusesAnUnsupportedDialect(t *testing.T) {
-	_, err := newTarget("db-1", &config.Config{Dialect: "oracle"}, "tok", "dsn", false)
+	_, err := newTarget("db-1", &config.Config{Dialect: "oracle"}, "tok", "dsn", false, query.Write)
 	if err == nil || err.Error() != `unsupported dialect "oracle"` {
 		t.Errorf("err = %v", err)
 	}
-	target, err := newTarget("db-1", &config.Config{}, "tok", "dsn", true)
+	target, err := newTarget("db-1", &config.Config{}, "tok", "dsn", true, query.Write)
 	if err != nil || target.driver.Dialect() != "postgres" || !target.verbose {
 		t.Errorf("target = %+v, err = %v", target, err)
+	}
+}
+
+// --queries takes off, read or write; anything else stops run and host run
+// before a profile or a pairing is read.
+func TestQueriesFlagIsValidated(t *testing.T) {
+	for _, tc := range []struct {
+		run  func(args []string, stdout, stderr io.Writer) int
+		want string
+	}{
+		{func(args []string, stdout, stderr io.Writer) int {
+			return cmdRun(args, stdout, stderr, log.New(io.Discard, "", 0))
+		}, "run: --queries: \"sometimes\" is not a mode: off, read or write\n"},
+		{func(args []string, stdout, stderr io.Writer) int {
+			return cmdHostRun(args, stdout, stderr, log.New(io.Discard, "", 0))
+		}, "host run: --queries: \"sometimes\" is not a mode: off, read or write\n"},
+	} {
+		isolateConfig(t)
+		var stdout, stderr bytes.Buffer
+		if code := tc.run([]string{"--queries", "sometimes"}, &stdout, &stderr); code != 2 || stderr.String() != tc.want {
+			t.Errorf("exit %d, stderr %q, want 2 and %q", code, stderr.String(), tc.want)
+		}
 	}
 }
 
@@ -218,7 +241,7 @@ func TestRefusedValuesAreListedOnce(t *testing.T) {
 
 func TestRunStopsWhenTheServerAsksForANewerClient(t *testing.T) {
 	url := fakeServer(t, map[string]func() (int, string){"exchange": upgradeRequired})
-	target, err := newTarget("db-1", &config.Config{ServerURL: url}, "tok", "dsn", false)
+	target, err := newTarget("db-1", &config.Config{ServerURL: url}, "tok", "dsn", false, query.Write)
 	if err != nil {
 		t.Fatal(err)
 	}

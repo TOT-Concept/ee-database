@@ -64,6 +64,34 @@ func (postgresDriver) Open(dsn string) (*sql.DB, error) {
 	return sql.Open("pgx", stdlib.RegisterConnConfig(cfg))
 }
 
+func (postgresDriver) OpenQueries(dsn string) (*sql.DB, error) {
+	cfg, err := postgresConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres dsn: %w", err)
+	}
+	// Extended protocol, the statement described first so each placeholder
+	// gets its column's type, and nothing cached: a query is one-off text.
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
+	return sql.Open("pgx", stdlib.RegisterConnConfig(cfg))
+}
+
+// QueryTx: a read-only transaction. A statement opening the query pool's
+// extended protocol is one statement, so nothing can end the transaction and
+// write after it.
+func (postgresDriver) QueryTx(ctx context.Context, db *sql.DB, _ string, _ bool) (*sql.Tx, error) {
+	return db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+}
+
+// ParseQuery prepares the statement (Parse and Describe, never Execute) and
+// deallocates it.
+func (postgresDriver) ParseQuery(ctx context.Context, tx *sql.Tx, statement string, _ []any) error {
+	stmt, err := tx.PrepareContext(ctx, statement)
+	if err != nil {
+		return err
+	}
+	return stmt.Close()
+}
+
 func (postgresDriver) DeriveDSN(baseDSN, databaseName string) (string, error) {
 	if databaseName == "" {
 		return "", errors.New("empty database name")

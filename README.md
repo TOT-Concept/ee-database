@@ -238,6 +238,7 @@ It also reports the bootstrap snapshot's table inventory and apply time.
 | `run … --create-missing --admin-dsn DSN` | Also create the target DSN's missing login via an admin connection (never stored) |
 | `run --all` | Sync every paired database concurrently (each needs a saved DSN) |
 | `run … --verbose` / `host run … --verbose` | Log every delta's write shape and timing, not just the per-window summary |
+| `run … --queries off\|read\|write` / `host run … --queries …` | What Entity Enricher may do with the replica through this client (default `write`); see [Queries from Entity Enricher](#queries-from-entity-enricher) |
 | `host pair --server URL --dsn BASE_DSN [--admin-dsn DSN] <token>` | Pair this machine as a managed sync host (token from the Sync hosts dialog — the "Sync hosts" toolbar button on the Database Sync page); one pairing per server, so several backends can be paired side by side. The base DSN's scheme (`postgres://` or `sqlserver://`) is the database type the host serves |
 | `host run [--server URL]` | Managed mode: auto-claim, create and sync every database sync assigned to this host — every paired server at once, or one with `--server` |
 | `host status` / `host disconnect [--server URL]` | Show / forget host pairings (`--server` picks one when several servers are paired) |
@@ -408,6 +409,43 @@ database: without it `sqlcmd` writes to the login's default database, usually
 Nothing is partially applied: the snapshot is one transaction, and a failed
 delta batch rolls back and is quarantined until you reinject it.
 
+## Queries from Entity Enricher
+
+From 1.8.0 the client also answers SQL queries the Entity Enricher interface
+sends over the same WebSocket, so the app can read the replica it fills. A
+query is one statement; its rows stream back in chunks, at most the number of
+rows the server asked for (it is told when there were more), and a query that
+runs too long times out or can be cancelled from the app.
+
+`--queries` (on `run` and `host run`) says what the interface may do:
+
+| Mode | Meaning |
+|---|---|
+| `write` (default) | Queries run, and the interface may offer write features. Those writes never travel as queries: they arrive as ordinary deltas. |
+| `read` | Queries run; the interface offers no write feature. |
+| `off` | Every query is answered with an error, and the server is told not to send any. |
+
+**A query is read-only in every mode.** It runs on a connection pool of its
+own (at most 4 connections, opened from the same DSN), never on the one
+applying deltas, and its transaction is always rolled back:
+
+- **PostgreSQL** runs it in a `READ ONLY` transaction, which the server
+  enforces, and through the extended protocol, which refuses a string holding
+  several statements.
+- **SQL Server** has no read-only transaction, so the client reads the batch
+  first and refuses one that names, as a keyword outside strings, comments and
+  quoted names, a statement that writes or ends the transaction (`INSERT`,
+  `UPDATE`, `DELETE`, `MERGE`, `EXEC`, `COMMIT`, `SELECT … INTO`,
+  `NEXT VALUE FOR`, …), or that does not start with `SELECT`, `WITH`,
+  `DECLARE`, `SET` or `WAITFOR` (a name opening a batch runs the procedure of
+  that name). This guarantee is weaker than PostgreSQL's: it rests on that
+  reading. The client's login still bounds what any statement can reach, so
+  keep it to the replica's database; where no query may ever run, use
+  `--queries=off`.
+
+A query can also be only validated: PostgreSQL prepares it without executing
+it, SQL Server compiles it under `SET NOEXEC ON`.
+
 ## Security model
 
 - One credential = one schema database = one client. Pairing again rotates the
@@ -421,6 +459,8 @@ delta batch rolls back and is quarantined until you reinject it.
 - Revoking the credential in the UI disconnects a live client instantly.
 - Recommended: run against a dedicated database role scoped to the synced
   schema.
+- Queries the app sends run read-only and can be refused altogether with
+  `--queries=off` (see [Queries from Entity Enricher](#queries-from-entity-enricher)).
 
 ## License
 

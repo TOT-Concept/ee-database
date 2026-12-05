@@ -34,6 +34,22 @@ type Driver interface {
 	connectProblem(err error) ConnectProblem
 	// Open returns a pool whose Exec accepts a delta's multi-statement script.
 	Open(dsn string) (*sql.DB, error)
+	// OpenQueries returns the pool that runs the server's query frames, apart
+	// from the one applying deltas so a session setting a query makes never
+	// reaches delta application. On PostgreSQL it sends each statement through
+	// the extended protocol, which refuses a string of several statements; on
+	// SQL Server it reads uniqueidentifier bytes as the server sends them.
+	OpenQueries(dsn string) (*sql.DB, error)
+	// QueryTx opens the transaction a server query runs in, on the query
+	// pool, first refusing a statement this database type cannot keep from
+	// writing; parse: the statement will only be validated. The caller always
+	// rolls the transaction back. PostgreSQL's is a read-only transaction,
+	// which the server enforces; SQL Server has none, so its batch is read
+	// first and refused when it names a statement that writes — a weaker
+	// guarantee.
+	QueryTx(ctx context.Context, db *sql.DB, statement string, parse bool) (*sql.Tx, error)
+	// ParseQuery validates the statement inside tx without executing it.
+	ParseQuery(ctx context.Context, tx *sql.Tx, statement string, args []any) error
 	// DeriveDSN composes a per-database DSN from a host's base DSN (a server,
 	// no database name) and the physical database name. The base DSN never
 	// leaves the machine; the name is the server-suggested snake_cased

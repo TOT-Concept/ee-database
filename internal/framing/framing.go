@@ -3,6 +3,7 @@
 package framing
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -12,9 +13,22 @@ const ProtocolVersion = "1"
 // === client → server ========================================================
 
 type Hello struct {
-	Type    string `json:"type"` // "hello"
-	Version string `json:"version"`
-	Agent   string `json:"agent"`
+	Type         string       `json:"type"` // "hello"
+	Version      string       `json:"version"`
+	Agent        string       `json:"agent"`
+	Capabilities Capabilities `json:"capabilities"`
+}
+
+// Capabilities negotiates behaviour newer than protocol "1": a server that
+// does not know a capability ignores it, and the server never uses one the
+// client did not announce.
+type Capabilities struct {
+	// Queries is the client's --queries mode: "off" | "read" | "write". The
+	// raw SQL of a query frame is read-only whatever the mode; it tells the
+	// server whether the interface may offer write features (which travel as
+	// entity deltas, never as query frames). "off" answers every query frame
+	// with a query_error.
+	Queries string `json:"queries"`
 }
 
 type Ack struct {
@@ -58,6 +72,47 @@ type Preflight struct {
 	Report PreflightReport `json:"report"`
 }
 
+// QueryColumn is one result column: its name and its database type name,
+// lowercased (int8, jsonb, nvarchar…).
+type QueryColumn struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// QueryColumns opens a query's answer, once, before any rows — empty for a
+// statement that returns no rows.
+type QueryColumns struct {
+	Type    string        `json:"type"` // "query_columns"
+	ID      string        `json:"id"`
+	Columns []QueryColumn `json:"columns"`
+}
+
+// QueryRows carries one chunk of rows, each an array of JSON-encoded cells;
+// a frame stays under the server's inbound frame limit.
+type QueryRows struct {
+	Type string            `json:"type"` // "query_rows"
+	ID   string            `json:"id"`
+	Rows []json.RawMessage `json:"rows"`
+}
+
+// QueryEnd ends a query that succeeded. Truncated: more than max_rows rows
+// existed and only max_rows were sent.
+type QueryEnd struct {
+	Type      string `json:"type"` // "query_end"
+	ID        string `json:"id"`
+	RowCount  int    `json:"row_count"`
+	Truncated bool   `json:"truncated"`
+	ElapsedMS int64  `json:"elapsed_ms"`
+}
+
+// QueryError ends a query that failed, was refused, timed out or was
+// cancelled. Exactly one of QueryEnd and QueryError ends each query.
+type QueryError struct {
+	Type    string `json:"type"` // "query_error"
+	ID      string `json:"id"`
+	Message string `json:"message"`
+}
+
 // === server → client ========================================================
 
 type Delta struct {
@@ -84,6 +139,38 @@ type Pong struct {
 	Type string `json:"type"` // "pong"
 }
 
+// Query asks the client to run, or only to validate, one SQL statement on its
+// replica. The client runs it read-only whatever its --queries mode.
+type Query struct {
+	Type string `json:"type"` // "query"
+	ID   string `json:"id"`
+	// SQL is exactly one statement, its placeholders already in the driver's
+	// form ($1… on PostgreSQL, @p1… on SQL Server).
+	SQL string `json:"sql"`
+	// Params are the positional values of the placeholders, JSON scalars.
+	// Numbers stay json.Number so an integer keeps every digit.
+	Params []any `json:"params"`
+	// Mode is "read" (run it and stream the rows) or "parse" (validate it,
+	// never execute it).
+	Mode      string `json:"mode"`
+	MaxRows   int    `json:"max_rows"`
+	TimeoutMS int    `json:"timeout_ms"`
+}
+
+// Cancel stops the running query of that id; it then ends with a
+// query_error "cancelled".
+type Cancel struct {
+	Type string `json:"type"` // "cancel"
+	ID   string `json:"id"`
+}
+
+// Unknown is a server frame of a type this release does not know. It is
+// ignored, so a newer server's frames never make the client reconnect in a
+// loop.
+type Unknown struct {
+	Type string
+}
+
 // Decode parses a server frame by its "type" discriminator.
 func Decode(raw []byte) (any, error) {
 	var head struct {
@@ -101,7 +188,21 @@ func Decode(raw []byte) (any, error) {
 		return f, nil
 	case "pong":
 		return Pong{Type: "pong"}, nil
+	case "query":
+		var f Query
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&f); err != nil {
+			return nil, err
+		}
+		return f, nil
+	case "cancel":
+		var f Cancel
+		if err := json.Unmarshal(raw, &f); err != nil {
+			return nil, err
+		}
+		return f, nil
 	default:
-		return nil, fmt.Errorf("frame: unknown type %q", head.Type)
+		return Unknown{Type: head.Type}, nil
 	}
 }

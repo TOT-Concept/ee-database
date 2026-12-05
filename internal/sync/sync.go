@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -19,17 +20,20 @@ import (
 	"github.com/TOT-Concept/ee-database/internal/apply"
 	"github.com/TOT-Concept/ee-database/internal/auth"
 	"github.com/TOT-Concept/ee-database/internal/framing"
+	"github.com/TOT-Concept/ee-database/internal/query"
 )
 
 const (
 	pingInterval = 30 * time.Second
+	// batchQueue is how many batch frames wait while one applies.
+	batchQueue = 16
 	// Batches carry rendered SQL for up to page_limit deltas.
 	maxReadBytes = 64 * 1024 * 1024
 )
 
 // Version is the CLI release version — single source for the version command,
 // run banners and the wire agent identity below.
-const Version = "1.7.0"
+const Version = "1.8.0"
 
 // Agent identifies this client in User-Agent and hello frames.
 const Agent = "ee-database/" + Version
@@ -72,6 +76,8 @@ type Options struct {
 	// Verbose adds the per-delta write shape and timing to the apply log.
 	// The batch-level shape line is printed either way.
 	Verbose bool
+	// Queries answers the server's query frames, while windows apply.
+	Queries *query.Executor
 }
 
 // summaryTables caps how many tables a non-verbose batch summary names; the
@@ -97,13 +103,16 @@ func IsPermanent(err error) bool {
 	return errors.As(err, &p)
 }
 
-// Conn wraps the WebSocket with mutex-free sequential send (single goroutine).
+// Conn wraps the WebSocket. Frames go out from several goroutines (the
+// pump, the pinger, each running query), one whole frame at a time.
 type Conn struct {
-	ws *websocket.Conn
+	ws     *websocket.Conn
+	sendMu sync.Mutex
 }
 
-// Dial opens the authenticated data-plane connection and sends the hello.
-func Dial(ctx context.Context, wsURL, accessToken string) (*Conn, error) {
+// Dial opens the authenticated data-plane connection and sends the hello,
+// announcing the client's capabilities.
+func Dial(ctx context.Context, wsURL, accessToken string, caps framing.Capabilities) (*Conn, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+accessToken)
 	header.Set("User-Agent", Agent)
@@ -113,7 +122,10 @@ func Dial(ctx context.Context, wsURL, accessToken string) (*Conn, error) {
 	}
 	ws.SetReadLimit(maxReadBytes)
 	c := &Conn{ws: ws}
-	if err := c.Send(ctx, framing.Hello{Type: "hello", Version: framing.ProtocolVersion, Agent: Agent}); err != nil {
+	hello := framing.Hello{
+		Type: "hello", Version: framing.ProtocolVersion, Agent: Agent, Capabilities: caps,
+	}
+	if err := c.Send(ctx, hello); err != nil {
 		_ = ws.Close(websocket.StatusInternalError, "hello failed")
 		return nil, err
 	}
@@ -151,11 +163,14 @@ func (c *Conn) RecvHost(ctx context.Context) (any, error) {
 	return framing.DecodeHost(raw)
 }
 
+// Send writes one frame. It is safe for concurrent use.
 func (c *Conn) Send(ctx context.Context, frame any) error {
 	raw, err := json.Marshal(frame)
 	if err != nil {
 		return err
 	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	return c.ws.Write(ctx, websocket.MessageText, raw)
 }
 
@@ -185,125 +200,158 @@ func (c *Conn) Close(code websocket.StatusCode, reason string) {
 func Pump(ctx context.Context, conn *Conn, db *sql.DB, logger *log.Logger,
 	rebootstrap func(context.Context) error, bootstrapPending bool,
 	opts Options) error {
+	// Cancelled on return: stops the pinger, the reader and the running
+	// queries, which are waited for, so none outlives its connection.
+	ctx, cancel := context.WithCancel(ctx)
+	defer opts.Queries.Wait()
+	defer cancel()
+
 	// Keepalive: drives intermediate proxies; the server answers pong frames.
-	pingCtx, pingCancel := context.WithCancel(ctx)
-	defer pingCancel()
 	go func() {
 		ticker := time.NewTicker(pingInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-pingCtx.Done():
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = conn.Send(pingCtx, framing.Ping{Type: "ping"})
+				_ = conn.Send(ctx, framing.Ping{Type: "ping"})
+			}
+		}
+	}()
+
+	// The reader keeps reading while a window applies: a query starts, and a
+	// cancel reaches its query, at once. Batches queue for the loop below; the
+	// server holds one window in flight until it is acked, so the queue stays
+	// short.
+	batches := make(chan framing.Batch, batchQueue)
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			frame, err := conn.Recv(ctx)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			switch f := frame.(type) {
+			case framing.Query:
+				opts.Queries.Start(ctx, f, conn.Send)
+			case framing.Cancel:
+				opts.Queries.Cancel(f.ID)
+			case framing.Pong:
+				// Heartbeat reply; nothing to do.
+			case framing.Unknown:
+				if opts.Verbose {
+					logger.Printf("ignoring a %q frame this release does not know", f.Type)
+				}
+			case framing.Batch:
+				select {
+				case batches <- f:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
 
 	for {
-		frame, err := conn.Recv(ctx)
-		if err != nil {
+		var f framing.Batch
+		select {
+		case f = <-batches:
+		case err := <-readErr:
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
-		switch f := frame.(type) {
-		case framing.Batch:
-			if f.SnapshotRequired || bootstrapPending {
-				if rebootstrap == nil {
-					logger.Printf("server paused the feed: re-run 'ee-database run' to re-apply the snapshot")
-					continue
-				}
-				if bootstrapPending {
-					logger.Printf("first publish landed: bootstrapping from the snapshot…")
-				} else {
-					logger.Printf("server paused the feed: re-applying the snapshot…")
-				}
-				if err := rebootstrap(ctx); err != nil {
-					if errors.Is(err, auth.ErrPublishRequired) {
-						// A push raced the publish state — keep idling.
-						logger.Printf("still waiting for the first schema publish…")
-						continue
-					}
-					return fmt.Errorf("re-bootstrap: %w", err)
-				}
-				bootstrapPending = false
-				if f.SnapshotRequired {
-					continue
-				}
-			}
-			if len(f.Deltas) == 0 {
+		if f.SnapshotRequired || bootstrapPending {
+			if rebootstrap == nil {
+				logger.Printf("server paused the feed: re-run 'ee-database run' to re-apply the snapshot")
 				continue
 			}
-			// "in one transaction" is not decoration: the window IS the
-			// replica's transaction unit (the server never ends a window
-			// inside a batch_id), which is the grouping an operator sizing a
-			// re-enrichment has to know.
-			logger.Printf("applying %d delta(s) (%d .. %d) in one transaction",
-				len(f.Deltas), f.Deltas[0].ID, f.Deltas[len(f.Deltas)-1].ID)
-			for i := range f.Deltas {
-				opts.Trigram.Check(f.Deltas[i].SQL, logger)
+			if bootstrapPending {
+				logger.Printf("first publish landed: bootstrapping from the snapshot…")
+			} else {
+				logger.Printf("server paused the feed: re-applying the snapshot…")
 			}
-			res, err := apply.Batch(ctx, db, f.Deltas, opts.Verbose)
-			if err != nil {
-				msg := err.Error()
-				failedID := res.FailedID
-				if failedID != nil {
-					for i := range f.Deltas {
-						if f.Deltas[i].ID == *failedID {
-							msg = opts.Driver.DescribeError(f.Deltas[i].SQL, err)
-							break
-						}
-					}
+			if err := rebootstrap(ctx); err != nil {
+				if errors.Is(err, auth.ErrPublishRequired) {
+					// A push raced the publish state — keep idling.
+					logger.Printf("still waiting for the first schema publish…")
+					continue
 				}
-				logger.Printf("delta apply failed:\n%s", msg)
-				if err := conn.Send(ctx, framing.ApplyError{
-					Type: "apply_error", DeltaID: failedID, Message: msg,
-				}); err != nil {
-					return err
-				}
-				if failedID == nil {
-					// Nothing to quarantine server-side (the failure did not
-					// name a delta), so the same window would come back
-					// unchanged — stop instead of spinning.
-					time.Sleep(300 * time.Millisecond)
-					conn.Close(websocket.StatusNormalClosure, "apply failed")
-					return PermanentError{Inner: fmt.Errorf(
-						"SQL apply failed — fix the cause and rerun 'ee-database run': %w", err)}
-				}
-				// The server quarantines that enrichment's whole batch and
-				// re-pushes without it, so the next frame carries the
-				// FOLLOWING enrichments: stay connected and keep applying
-				// instead of exiting and stalling the queue behind one bad
-				// row. The quarantined work stays visible in the Database
-				// Sync page's Quarantine tab until it is reinjected or dropped.
-				logger.Printf(
-					"delta %d quarantined server-side; continuing with the rest of the queue",
-					*failedID,
-				)
+				return fmt.Errorf("re-bootstrap: %w", err)
+			}
+			bootstrapPending = false
+			if f.SnapshotRequired {
 				continue
 			}
-			for _, d := range res.Deltas {
-				logger.Printf("  delta %d %s %s%s (%s) — %s", d.ID, d.Kind, d.Op,
-					entitySuffix(d.EntityType), roundedDuration(d.Elapsed),
-					d.Shape.Summary(0))
+		}
+		if len(f.Deltas) == 0 {
+			continue
+		}
+		// "in one transaction" is not decoration: the window IS the
+		// replica's transaction unit (the server never ends a window
+		// inside a batch_id), which is the grouping an operator sizing a
+		// re-enrichment has to know.
+		logger.Printf("applying %d delta(s) (%d .. %d) in one transaction",
+			len(f.Deltas), f.Deltas[0].ID, f.Deltas[len(f.Deltas)-1].ID)
+		for i := range f.Deltas {
+			opts.Trigram.Check(f.Deltas[i].SQL, logger)
+		}
+		res, err := apply.Batch(ctx, db, f.Deltas, opts.Verbose)
+		if err != nil {
+			msg := err.Error()
+			failedID := res.FailedID
+			if failedID != nil {
+				for i := range f.Deltas {
+					if f.Deltas[i].ID == *failedID {
+						msg = opts.Driver.DescribeError(f.Deltas[i].SQL, err)
+						break
+					}
+				}
 			}
-			// The write shape, said once per window: an acked delta is gone
-			// server-side, so this log line is the only lasting record of what
-			// one enrichment costs this replica (issue #139).
-			logger.Printf("applied %d delta(s) in %s — %s", len(f.Deltas),
-				roundedDuration(res.Elapsed), res.Shape.Summary(opts.maxSummaryTables()))
-			if err := conn.Send(ctx, framing.Ack{Type: "ack", UpToID: res.LastID}); err != nil {
+			logger.Printf("delta apply failed:\n%s", msg)
+			if err := conn.Send(ctx, framing.ApplyError{
+				Type: "apply_error", DeltaID: failedID, Message: msg,
+			}); err != nil {
 				return err
 			}
-			logger.Printf("acked up to delta %d", res.LastID)
-		case framing.Pong:
-			// Heartbeat reply; nothing to do.
-		default:
-			logger.Printf("unexpected frame: %T", frame)
+			if failedID == nil {
+				// Nothing to quarantine server-side (the failure did not
+				// name a delta), so the same window would come back
+				// unchanged — stop instead of spinning.
+				time.Sleep(300 * time.Millisecond)
+				conn.Close(websocket.StatusNormalClosure, "apply failed")
+				return PermanentError{Inner: fmt.Errorf(
+					"SQL apply failed — fix the cause and rerun 'ee-database run': %w", err)}
+			}
+			// The server quarantines that enrichment's whole batch and
+			// re-pushes without it, so the next frame carries the
+			// FOLLOWING enrichments: stay connected and keep applying
+			// instead of exiting and stalling the queue behind one bad
+			// row. The quarantined work stays visible in the Database
+			// Sync page's Quarantine tab until it is reinjected or dropped.
+			logger.Printf(
+				"delta %d quarantined server-side; continuing with the rest of the queue",
+				*failedID,
+			)
+			continue
 		}
+		for _, d := range res.Deltas {
+			logger.Printf("  delta %d %s %s%s (%s) — %s", d.ID, d.Kind, d.Op,
+				entitySuffix(d.EntityType), roundedDuration(d.Elapsed),
+				d.Shape.Summary(0))
+		}
+		// The write shape, said once per window: an acked delta is gone
+		// server-side, so this log line is the only lasting record of what
+		// one enrichment costs this replica (issue #139).
+		logger.Printf("applied %d delta(s) in %s — %s", len(f.Deltas),
+			roundedDuration(res.Elapsed), res.Shape.Summary(opts.maxSummaryTables()))
+		if err := conn.Send(ctx, framing.Ack{Type: "ack", UpToID: res.LastID}); err != nil {
+			return err
+		}
+		logger.Printf("acked up to delta %d", res.LastID)
 	}
 }
 

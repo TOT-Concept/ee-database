@@ -436,6 +436,8 @@ func runHostPairing(ctx context.Context, pairing *config.HostPairing,
 type managedChild struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	// t is the sync's target; its refresh token is final once done is closed.
+	t *target
 }
 
 // retarget is a registration whose sync found by itself — from the claim that
@@ -571,7 +573,7 @@ func (r *hostRunner) connectAndPump() (bool, error) {
 			case framing.HostRegistrationAssigned:
 				r.ensure(f.Registration)
 			case framing.HostRegistrationRevoked:
-				r.stop(f.DatabaseID, "assignment revoked")
+				r.forget(f.DatabaseID, r.stop(f.DatabaseID, "assignment revoked"))
 			case framing.Pong:
 				// Heartbeat reply; nothing to do.
 			default:
@@ -615,7 +617,7 @@ func (r *hostRunner) reconcile(regs []framing.HostRegistration) {
 	}
 	r.mu.Unlock()
 	for _, id := range stale {
-		r.stop(id, "no longer assigned")
+		r.forget(id, r.stop(id, "no longer assigned"))
 	}
 	for _, reg := range regs {
 		r.ensure(reg)
@@ -759,7 +761,7 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 	}
 
 	childCtx, childCancel := context.WithCancel(r.ctx)
-	child := &managedChild{cancel: childCancel, done: make(chan struct{})}
+	child := &managedChild{cancel: childCancel, done: make(chan struct{}), t: t}
 	r.mu.Lock()
 	r.children[reg.DatabaseID] = child
 	r.mu.Unlock()
@@ -868,17 +870,37 @@ func (r *hostRunner) claim(databaseID string) (*auth.ClaimResponse, error) {
 	return r.auth.Claim(ctx, access.AccessToken, databaseID)
 }
 
-func (r *hostRunner) stop(databaseID, reason string) {
+// stop ends one registration's sync and returns it, nil when none was running.
+func (r *hostRunner) stop(databaseID, reason string) *managedChild {
 	r.mu.Lock()
 	child := r.children[databaseID]
 	delete(r.children, databaseID)
 	r.mu.Unlock()
 	if child == nil {
-		return
+		return nil
 	}
 	r.logger.Printf("stopping %s: %s", databaseID, reason)
 	child.cancel()
 	<-child.done
+	return child
+}
+
+// forget clears the profile of a registration taken off this host. Its
+// credential is revoked with the assignment, and the profile folder is the one
+// a manual `ee-database run` of the same database reads: left behind, it hands
+// that run a revoked token and this host's DSN. A profile a manual pairing has
+// rewritten since no longer holds this host's token and is kept.
+func (r *hostRunner) forget(databaseID string, child *managedChild) {
+	if child == nil || child.t == nil {
+		return
+	}
+	cleared, err := config.ClearProfileHolding(databaseID, child.t.refresh)
+	switch {
+	case err != nil:
+		r.logger.Printf("%s: could not clear its profile: %v", databaseID, err)
+	case cleared:
+		r.logger.Printf("%s: profile cleared", databaseID)
+	}
 }
 
 func (r *hostRunner) stopAll() {

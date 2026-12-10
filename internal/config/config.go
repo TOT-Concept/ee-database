@@ -317,6 +317,23 @@ func RenameProfile(oldKey, newKey string) error {
 	return os.Rename(oldDir, newDir)
 }
 
+// ClearProfileHolding removes one profile's on-disk pairing state only while
+// it still holds refreshToken, and reports whether it did: a profile another
+// pairing has rewritten since belongs to that pairing and stays.
+func ClearProfileHolding(key, refreshToken string) (bool, error) {
+	_, stored, err := LoadProfile(key)
+	if errors.Is(err, ErrNotPaired) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if stored != refreshToken {
+		return false, nil
+	}
+	return true, ClearProfile(key)
+}
+
 // ClearProfile removes one profile's on-disk pairing state.
 func ClearProfile(key string) error {
 	p, err := ProfileDir(key)

@@ -620,3 +620,45 @@ func randomHex(t *testing.T) string {
 	}
 	return hex.EncodeToString(raw)
 }
+
+// A registration taken off the host has its credential revoked with it. The
+// host clears the profile it wrote, so that a manual run of the same database
+// reads neither the revoked token nor this host's DSN — unless a manual
+// pairing has rewritten that profile in the meantime, which then stays.
+func TestHostForgetsTheProfileOfARegistrationTakenOffIt(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored string
+		cleared      bool
+	}{
+		{"own profile", "old-token", true},
+		{"repaired by hand", "manual-token", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, logged := hostRunnerFor(t, fakeServer(t, nil))
+			target := managedTarget(t, runner, 1)
+			if tc.stored != target.refresh {
+				if err := config.SaveProfile("db-1", target.cfg, tc.stored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stopped := make(chan struct{})
+			runner.children["db-1"] = &managedChild{
+				cancel: func() { close(stopped) }, done: stopped, t: target,
+			}
+
+			runner.reconcile(nil)
+
+			_, token, err := config.LoadProfile("db-1")
+			if tc.cleared {
+				if !errors.Is(err, config.ErrNotPaired) || config.LoadProfileDSN("db-1") != "" {
+					t.Errorf("profile kept: token = %q, err = %v", token, err)
+				}
+				if !strings.Contains(logged.String(), "db-1: profile cleared") {
+					t.Errorf("log = %q", logged.String())
+				}
+			} else if err != nil || token != tc.stored {
+				t.Errorf("profile lost: token = %q, err = %v", token, err)
+			}
+		})
+	}
+}

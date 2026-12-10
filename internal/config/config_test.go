@@ -180,3 +180,20 @@ func TestClearProfileDSNKeepsThePairing(t *testing.T) {
 		t.Fatal("an invalid key must be refused")
 	}
 }
+
+func TestClearProfileHoldingKeepsARewrittenProfile(t *testing.T) {
+	tempRoot(t)
+	cfg := &Config{DatabaseID: "id-1", ServerURL: "https://x"}
+	if err := SaveProfile("id-1", cfg, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, err := ClearProfileHolding("id-1", "old"); err != nil || cleared {
+		t.Fatalf("cleared = %v, err = %v", cleared, err)
+	}
+	if cleared, err := ClearProfileHolding("id-1", "new"); err != nil || !cleared {
+		t.Fatalf("cleared = %v, err = %v", cleared, err)
+	}
+	if cleared, err := ClearProfileHolding("id-1", "new"); err != nil || cleared {
+		t.Fatalf("absent profile: cleared = %v, err = %v", cleared, err)
+	}
+}

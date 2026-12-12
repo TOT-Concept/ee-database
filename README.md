@@ -261,10 +261,17 @@ reacts to assignments made in the Entity Enricher UI (or API): it claims the
 credential, derives the database's DSN from the base DSN plus the
 server-suggested snake_cased name (override per registration via
 `database_names` in the host `config.json`), creates the database if missing,
-runs the rights preflight, and starts the ordinary sync loop. A database
-already paired with another client is reported and skipped — never hijacked.
-Revoking the host in the UI cuts the machine off entirely, including every
-credential it claimed.
+runs the rights preflight, and starts the ordinary sync loop. Assigning a
+database to the host in the UI takes it over from the client that held it,
+whose credential is revoked; pairing a client manually takes it off the host.
+A local profile a manual pairing left on the host's machine without a saved
+DSN is taken over the same way: the host claims the database and derives the
+DSN from its base DSN.
+A registration the host cannot start (the claim, its local profile, creating
+the database, connecting to it) is logged, reported to the server — the
+database's Sync client card shows the reason (from 1.9.0) — and tried again
+every minute. Revoking the host in the UI cuts the machine off entirely,
+including every credential it claimed.
 
 ```bash
 # 1. Register a host on the Database Sync page ("Sync hosts" toolbar button →

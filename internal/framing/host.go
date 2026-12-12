@@ -22,6 +22,18 @@ type HostHello struct {
 	Dialect string `json:"dialect,omitempty"`
 }
 
+// HostRegistrationStatus tells the server why this host could not start a
+// registration — Stage and Error set — or, with no Error, that it started it.
+// The server shows it on the database's Sync client card (CLI >= 1.9.0).
+type HostRegistrationStatus struct {
+	Type       string `json:"type"` // "registration_status"
+	DatabaseID string `json:"database_id"`
+	// Stage is the step that failed: claim, profile, create_database,
+	// connect or sync.
+	Stage string `json:"stage,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
 // Preflight (preflight report) and Ping are shared with the data plane.
 
 // === server → host ==========================================================
@@ -35,10 +47,6 @@ type HostRegistration struct {
 	// TargetGeneration counts the changes of the registration's target
 	// database: a local profile claimed at another count is the old target's.
 	TargetGeneration int `json:"target_generation"`
-	// Claimable is false while another client holds the active credential — a
-	// live classic pairing is reported, never evicted.
-	Claimable           bool `json:"claimable"`
-	HasActiveCredential bool `json:"has_active_credential"`
 }
 
 // HostAssigned is the reconcile list sent after hello: the full set of

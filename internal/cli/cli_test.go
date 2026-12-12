@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/TOT-Concept/ee-database/internal/apply"
 	"github.com/TOT-Concept/ee-database/internal/auth"
@@ -278,6 +281,7 @@ func hostRunnerFor(t *testing.T, serverURL string) (*hostRunner, *bytes.Buffer) 
 		logger:   log.New(&logged, "", 0),
 		stdout:   io.Discard,
 		children: make(map[string]*managedChild),
+		assigned: make(map[string]framing.HostRegistration),
 		wake:     make(chan struct{}, 1),
 	}, &logged
 }
@@ -294,7 +298,7 @@ func TestHostEnsureSkipsARegistrationOfAnotherDatabaseType(t *testing.T) {
 	for dialect, label := range map[string]string{"sqlserver": "SQL Server", "oracle": "oracle"} {
 		runner, logged := hostRunnerFor(t, fakeServer(t, nil))
 		runner.ensure(framing.HostRegistration{
-			DatabaseID: "db-1", Name: "Films", Dialect: dialect, Claimable: true,
+			DatabaseID: "db-1", Name: "Films", Dialect: dialect,
 		})
 		want := `registration "Films" targets ` + label + "; this host serves PostgreSQL — skipping\n"
 		if logged.String() != want {
@@ -316,13 +320,89 @@ func TestHostEnsureSkipsAClaimThatNeedsANewerClient(t *testing.T) {
 	})
 	runner, logged := hostRunnerFor(t, url)
 	runner.ensure(framing.HostRegistration{
-		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", Claimable: true,
+		DatabaseID: "db-1", Name: "Films", Dialect: "postgres",
 	})
-	if want := "Films: " + upgradeSentence + " — skipping"; !strings.Contains(logged.String(), want) {
+	if want := "Films: " + upgradeSentence; !strings.Contains(logged.String(), want) {
 		t.Errorf("log = %q, want %q", logged.String(), want)
 	}
 	if _, _, err := config.LoadProfile("db-1"); !errors.Is(err, config.ErrNotPaired) {
 		t.Errorf("a profile was written (err = %v)", err)
+	}
+}
+
+// A registration the host cannot start is reported to the server over the
+// control plane, with the step that failed — the Sync client card shows it.
+func TestHostReportsWhyARegistrationDidNotStart(t *testing.T) {
+	received := make(chan []byte, 4)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = ws.CloseNow() }()
+		for {
+			_, raw, err := ws.Read(r.Context())
+			if err != nil {
+				return
+			}
+			received <- raw
+		}
+	}))
+	defer control.Close()
+	url := fakeServer(t, map[string]func() (int, string){
+		"host-exchange": hostExchangeOK,
+		"claim":         func() (int, string) { return http.StatusInternalServerError, `{"detail": "boom"}` },
+	})
+	runner, _ := hostRunnerFor(t, url)
+	ctx := context.Background()
+	conn, err := eesync.DialHost(ctx, "ws"+strings.TrimPrefix(control.URL, "http"), "access", "postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	<-received // the hello
+	runner.control = conn
+
+	runner.ensure(framing.HostRegistration{DatabaseID: "db-1", Name: "Films", Dialect: "postgres"})
+
+	var status framing.HostRegistrationStatus
+	if err := json.Unmarshal(<-received, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Type != "registration_status" || status.DatabaseID != "db-1" || status.Stage != "claim" ||
+		!strings.Contains(status.Error, "Films: claim failed") {
+		t.Errorf("status = %+v", status)
+	}
+}
+
+// A local profile left by a manual pairing, with no saved DSN, does not stop
+// the host: the database is assigned to it, so it claims it for itself.
+func TestHostClaimsOverAManualProfileWithoutDSN(t *testing.T) {
+	var claims atomic.Int64
+	url := fakeServer(t, map[string]func() (int, string){
+		"host-exchange": hostExchangeOK,
+		"claim": func() (int, string) {
+			claims.Add(1)
+			return http.StatusOK, `{"refresh_token": "host-token", "server_url": "x", "database_id": "db-1",` +
+				` "database_name": "Films", "dialect": "postgres", "suggested_database_name": "films",` +
+				` "target_generation": 0, "credential": {}}`
+		},
+	})
+	runner, _ := hostRunnerFor(t, url)
+	if err := config.SaveProfile("db-1", &config.Config{
+		DatabaseID: "db-1", DatabaseName: "Films", Dialect: "postgres", ServerURL: url,
+	}, "manual-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	runner.ensure(framing.HostRegistration{DatabaseID: "db-1", Name: "Films", Dialect: "postgres"})
+
+	_, token, err := config.LoadProfile("db-1")
+	if err != nil || claims.Load() != 1 || token != "host-token" {
+		t.Fatalf("claims %d, token %q, err %v", claims.Load(), token, err)
+	}
+	if dsn := config.LoadProfileDSN("db-1"); !strings.HasSuffix(dsn, "/films") {
+		t.Errorf("dsn = %q, want the base DSN's server with the database films", dsn)
 	}
 }
 
@@ -538,7 +618,7 @@ func TestPreflightAfterCreatingTheDatabase(t *testing.T) {
 				var stdout bytes.Buffer // written by ensure only, on this goroutine
 				runner.stdout = &stdout
 				runner.ensure(framing.HostRegistration{
-					DatabaseID: "db-1", Name: "Films", Dialect: server.dialect, Claimable: true,
+					DatabaseID: "db-1", Name: "Films", Dialect: server.dialect,
 				})
 				runner.wg.Wait()
 				if stdout.Len() == 0 {

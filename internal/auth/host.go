@@ -73,12 +73,6 @@ type ClaimResponse struct {
 	TargetGeneration int `json:"target_generation"`
 }
 
-// ErrNotClaimable marks the claim 409: another client holds the database's
-// active credential — reported, never evicted (the hijack guard).
-type ErrNotClaimable struct{ Body string }
-
-func (e ErrNotClaimable) Error() string { return "not claimable: " + e.Body }
-
 // Claim mints the per-database credential for a registration assigned to this
 // host, authorized by the host access token.
 func (c *Client) Claim(ctx context.Context, accessToken, databaseID string) (*ClaimResponse, error) {
@@ -98,10 +92,7 @@ func (c *Client) Claim(ctx context.Context, accessToken, databaseID string) (*Cl
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
-		switch resp.StatusCode {
-		case http.StatusConflict:
-			return nil, ErrNotClaimable{Body: strings.TrimSpace(string(raw))}
-		case http.StatusUpgradeRequired:
+		if resp.StatusCode == http.StatusUpgradeRequired {
 			return nil, upgradeRequired(raw)
 		}
 		return nil, fmt.Errorf("claim: server returned %d: %s",

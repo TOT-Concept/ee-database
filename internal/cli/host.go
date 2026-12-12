@@ -417,6 +417,7 @@ func runHostPairing(ctx context.Context, pairing *config.HostPairing,
 		verbose:   verbose,
 		queries:   queries,
 		children:  make(map[string]*managedChild),
+		assigned:  make(map[string]framing.HostRegistration),
 		wake:      make(chan struct{}, 1),
 	}
 	logger.Printf("ee-database %s host %q connecting to %s", Version, cfg.HostName, cfg.ServerURL)
@@ -466,6 +467,12 @@ type hostRunner struct {
 
 	mu       sync.Mutex
 	children map[string]*managedChild
+	// assigned is the server's latest list of the registrations assigned to
+	// this host: those not running are started again on every retry tick.
+	assigned map[string]framing.HostRegistration
+	// control is the live control-plane connection, nil between two: what a
+	// registration's start reports goes through it.
+	control *eesync.Conn
 	// retargets are handed over by the children and taken by the control
 	// loop, the one caller of ensure; wake tells it that some are waiting.
 	retargets []retarget
@@ -516,6 +523,14 @@ func (r *hostRunner) connectAndPump() (bool, error) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "client exit")
 	r.logger.Printf("control plane connected ✓ waiting for assignments")
+	r.mu.Lock()
+	r.control = conn
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.control = nil
+		r.mu.Unlock()
+	}()
 
 	if err := conn.Send(r.ctx, framing.Preflight{Type: "preflight", Report: r.preflight}); err != nil {
 		r.logger.Printf("warning: could not send host preflight: %v", err)
@@ -555,6 +570,12 @@ func (r *hostRunner) connectAndPump() (bool, error) {
 		}
 	}()
 
+	// A registration that could not start is tried again on this tick: once
+	// its cause is fixed (the database server is up, the right is granted),
+	// it starts without restarting the host.
+	retry := time.NewTicker(hostRetryInterval)
+	defer retry.Stop()
+
 	for {
 		select {
 		case err := <-recvErr:
@@ -564,13 +585,21 @@ func (r *hostRunner) connectAndPump() (bool, error) {
 			return true, err
 		case <-r.wake:
 			r.restartRetargeted()
+		case <-retry.C:
+			r.retryAssigned()
 		case frame := <-frames:
 			switch f := frame.(type) {
 			case framing.HostAssigned:
 				r.reconcile(f.Registrations)
 			case framing.HostRegistrationAssigned:
+				r.mu.Lock()
+				r.assigned[f.Registration.DatabaseID] = f.Registration
+				r.mu.Unlock()
 				r.ensure(f.Registration)
 			case framing.HostRegistrationRevoked:
+				r.mu.Lock()
+				delete(r.assigned, f.DatabaseID)
+				r.mu.Unlock()
 				r.forget(f.DatabaseID, r.stop(f.DatabaseID, "assignment revoked"))
 			case framing.Pong:
 				// Heartbeat reply; nothing to do.
@@ -596,6 +625,11 @@ func (r *hostRunner) restartRetargeted() {
 		if err != nil || cfgP.TargetGeneration != p.from {
 			continue
 		}
+		r.mu.Lock()
+		if _, ok := r.assigned[p.reg.DatabaseID]; ok {
+			r.assigned[p.reg.DatabaseID] = p.reg
+		}
+		r.mu.Unlock()
 		r.ensure(p.reg)
 	}
 }
@@ -603,10 +637,13 @@ func (r *hostRunner) restartRetargeted() {
 // reconcile trues the children up against the authoritative assigned list.
 func (r *hostRunner) reconcile(regs []framing.HostRegistration) {
 	want := make(map[string]bool, len(regs))
+	assigned := make(map[string]framing.HostRegistration, len(regs))
 	for _, reg := range regs {
 		want[reg.DatabaseID] = true
+		assigned[reg.DatabaseID] = reg
 	}
 	r.mu.Lock()
+	r.assigned = assigned
 	var stale []string
 	for id := range r.children {
 		if !want[id] {
@@ -622,8 +659,55 @@ func (r *hostRunner) reconcile(regs []framing.HostRegistration) {
 	}
 }
 
+// hostRetryInterval is how often the registrations that could not start are
+// tried again.
+const hostRetryInterval = time.Minute
+
+// retryAssigned starts again every assigned registration that is not running.
+func (r *hostRunner) retryAssigned() {
+	r.mu.Lock()
+	regs := make([]framing.HostRegistration, 0, len(r.assigned))
+	for id, reg := range r.assigned {
+		if _, running := r.children[id]; !running {
+			regs = append(regs, reg)
+		}
+	}
+	r.mu.Unlock()
+	for _, reg := range regs {
+		r.ensure(reg)
+	}
+}
+
+// fail logs why a registration could not start and tells the server, which
+// shows it on the database's Sync client card. stage names the step: claim,
+// profile, create_database, connect or sync.
+func (r *hostRunner) fail(logger *log.Logger, databaseID, stage, format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	logger.Print(message)
+	r.sendStatus(framing.HostRegistrationStatus{
+		Type: "registration_status", DatabaseID: databaseID, Stage: stage, Error: message,
+	})
+}
+
+// sendStatus is best effort: with the control plane down the server has
+// dropped the host's reports anyway, and the next retry reports again.
+func (r *hostRunner) sendStatus(status framing.HostRegistrationStatus) {
+	r.mu.Lock()
+	conn := r.control
+	r.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	defer cancel()
+	if err := conn.Send(ctx, status); err != nil {
+		r.logger.Printf("warning: could not report %s to the server: %v", status.DatabaseID, err)
+	}
+}
+
 // ensure claims, provisions and starts one registration's data-plane loop.
-// Failures are logged and skipped — the next reconcile retries them.
+// Failures are logged, reported to the server and skipped — the next retry
+// tick or reconcile tries them again.
 func (r *hostRunner) ensure(reg framing.HostRegistration) {
 	// Checked before any claim: a registration of the other database type
 	// (assigned to this host by hand) must not leave a credential spent and a
@@ -643,9 +727,18 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 		r.logger.Printf("%s: the target database changed — claiming it afresh", reg.Name)
 		r.stop(reg.DatabaseID, "target database changed")
 		if err := config.ClearProfile(reg.DatabaseID); err != nil {
-			r.logger.Printf("%s: %v", reg.Name, err)
+			r.fail(r.logger, reg.DatabaseID, "profile", "%s: %v", reg.Name, err)
 			return
 		}
+		claimed = false
+	}
+	if claimed && config.LoadProfileDSN(reg.DatabaseID) == "" {
+		// A profile with no saved DSN is a manual pairing's, whose 'run'
+		// passes --dsn each time: the host cannot sync with it. The database
+		// is assigned to this host, so it takes it over with a claim of its
+		// own (which revokes that pairing's credential) and a DSN derived
+		// from its base DSN.
+		r.logger.Printf("%s: the local profile is a manual pairing's with no saved DSN — claiming it for this host", reg.Name)
 		claimed = false
 	}
 
@@ -659,19 +752,14 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 	var claim *auth.ClaimResponse
 	if !claimed {
 		// Not claimed yet on this machine.
-		if !reg.Claimable {
-			r.logger.Printf("%s: another client is already paired — skipping "+
-				"(revoke its credential or move the sync under this host)", reg.Name)
-			return
-		}
 		claim, err = r.claim(reg.DatabaseID)
 		if err != nil {
-			var notClaimable auth.ErrNotClaimable
+			// The upgrade sentence says what to do; any other refusal is retried.
 			var upgrade auth.ErrUpgradeRequired
-			if errors.As(err, &notClaimable) || errors.As(err, &upgrade) {
-				r.logger.Printf("%s: %v — skipping", reg.Name, err)
+			if errors.As(err, &upgrade) {
+				r.fail(r.logger, reg.DatabaseID, "claim", "%s: %v", reg.Name, err)
 			} else {
-				r.logger.Printf("%s: claim failed: %v (retried on next reconcile)", reg.Name, err)
+				r.fail(r.logger, reg.DatabaseID, "claim", "%s: claim failed: %v", reg.Name, err)
 			}
 			return
 		}
@@ -690,36 +778,32 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 		// be taken for a claimed one on every later reconcile.
 		dsn, err := r.driver.DeriveDSN(r.baseDSN, name)
 		if err != nil {
-			r.logger.Printf("%s: derive dsn: %v", reg.Name, err)
+			r.fail(r.logger, reg.DatabaseID, "profile", "%s: derive dsn: %v", reg.Name, err)
 			return
 		}
 		if err := config.SaveProfile(reg.DatabaseID, cfgP, claim.RefreshToken); err != nil {
-			r.logger.Printf("%s: save profile: %v", reg.Name, err)
+			r.fail(r.logger, reg.DatabaseID, "profile", "%s: save profile: %v", reg.Name, err)
 			return
 		}
 		refreshP = claim.RefreshToken
 		if err := config.SaveProfileDSN(reg.DatabaseID, dsn); err != nil {
-			r.logger.Printf("%s: save dsn: %v", reg.Name, err)
+			r.fail(r.logger, reg.DatabaseID, "profile", "%s: save dsn: %v", reg.Name, err)
 			return
 		}
 		r.logger.Printf("claimed %s → local database %q", reg.Name, name)
 	}
 
 	dsn := config.LoadProfileDSN(reg.DatabaseID)
-	if dsn == "" {
-		r.logger.Printf("%s: profile has no saved DSN — run "+
-			"'ee-database run --database %s --dsn <dsn> --save-dsn' once", reg.Name, reg.DatabaseID)
-		return
-	}
 	unlock, err := config.LockProfile(reg.DatabaseID)
 	if err != nil {
-		r.logger.Printf("%s: %v — skipping (a classic runner holds it?)", reg.Name, err)
+		r.fail(r.logger, reg.DatabaseID, "profile",
+			"%s: %v — an 'ee-database run' of this database still runs on this machine: stop it", reg.Name, err)
 		return
 	}
 
 	ensured, err := r.driver.EnsureDatabase(r.ctx, dsn, r.adminDSN)
 	if err != nil {
-		r.logger.Printf("%s: create-missing: %v (retried on next reconcile)", reg.Name, err)
+		r.fail(r.logger, reg.DatabaseID, "create_database", "%s: create-missing: %v", reg.Name, err)
 		unlock()
 		return
 	}
@@ -731,12 +815,12 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 	}
 	db, err := r.driver.Open(dsn)
 	if err != nil {
-		r.logger.Printf("%s: %v", reg.Name, err)
+		r.fail(r.logger, reg.DatabaseID, "connect", "%s: %v", reg.Name, err)
 		unlock()
 		return
 	}
 	if err := db.PingContext(r.ctx); err != nil {
-		r.logger.Printf("%s: cannot reach the target database: %v", reg.Name, err)
+		r.fail(r.logger, reg.DatabaseID, "connect", "%s: cannot reach the target database: %v", reg.Name, err)
 		db.Close()
 		unlock()
 		return
@@ -766,6 +850,7 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 
 	childLogger := log.New(os.Stderr, r.logPrefix+"["+targetLabel(t)+"] ", log.LstdFlags)
 	childLogger.Printf("syncing (managed)")
+	r.sendStatus(framing.HostRegistrationStatus{Type: "registration_status", DatabaseID: reg.DatabaseID})
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -782,7 +867,7 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 			// claims afresh: the claim that revealed the change is this
 			// host's, so the registration is its to claim.
 			next := reg
-			next.TargetGeneration, next.Claimable = generation, true
+			next.TargetGeneration = generation
 			r.retargets = append(r.retargets, retarget{reg: next, from: cfgP.TargetGeneration})
 		}
 		r.mu.Unlock()
@@ -805,25 +890,14 @@ func (r *hostRunner) syncManaged(ctx context.Context, t *target, db *sql.DB, log
 	if errors.Is(err, errCredentialRevoked) && ctx.Err() == nil {
 		// The stored token died out from under this profile — a previous
 		// classic pairing, a claim minted by a since-revoked host, or a change
-		// of the target database. The claim endpoint sanctions re-claim by the
-		// assigned host as rotation, so the stale credential is disposable:
-		// mint a fresh one. One attempt per start — a second 401 means it was
-		// revoked again mid-run.
+		// of the target database. The assigned host's claim replaces any
+		// active credential, so the stale one is disposable: mint a fresh
+		// one. One attempt per start — a second 401 means it was revoked
+		// again mid-run.
 		logger.Printf("credential revoked — re-claiming via host")
 		claim, cerr := r.claim(t.key)
-		var notClaimable auth.ErrNotClaimable
-		var upgrade auth.ErrUpgradeRequired
-		switch {
-		case errors.As(cerr, &notClaimable):
-			logger.Printf("stopped: %v — revoke the other client's "+
-				"credential first", cerr)
-			return 0, false
-		case errors.As(cerr, &upgrade):
-			logger.Printf("stopped: %v", cerr)
-			return 0, false
-		case cerr != nil:
-			logger.Printf("stopped: re-claim failed: %v "+
-				"(retried on next reconcile)", cerr)
+		if cerr != nil {
+			r.fail(logger, t.key, "claim", "stopped: re-claim failed: %v", cerr)
 			return 0, false
 		}
 		if targetChanged(*t.cfg, claim.TargetGeneration) {
@@ -845,13 +919,12 @@ func (r *hostRunner) syncManaged(ctx context.Context, t *target, db *sql.DB, log
 		logger.Printf("re-claimed — resuming sync")
 		err = runForever(ctx, t, db, logger)
 		if errors.Is(err, errCredentialRevoked) {
-			logger.Printf("stopped: credential revoked again after " +
-				"re-claim — retried on next reconcile")
+			r.fail(logger, t.key, "sync", "stopped: credential revoked again after re-claim")
 			return 0, false
 		}
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		logger.Printf("stopped: %v", err)
+		r.fail(logger, t.key, "sync", "stopped: %v", err)
 	} else {
 		logger.Println("stopped.")
 	}

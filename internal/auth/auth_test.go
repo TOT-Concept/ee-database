@@ -125,9 +125,8 @@ func TestOtherRefusalsAreNotUpgrades(t *testing.T) {
 		t.Errorf("exchange: err = %v, want the plain 401", err)
 	}
 	_, err = c.Claim(ctx, "tok", "db-1")
-	var notClaimable ErrNotClaimable
-	if !errors.As(err, &notClaimable) {
-		t.Errorf("claim: err = %v, want ErrNotClaimable", err)
+	if errors.As(err, &upgrade) || !strings.Contains(err.Error(), "409") {
+		t.Errorf("claim: err = %v, want the plain 409", err)
 	}
 }
 

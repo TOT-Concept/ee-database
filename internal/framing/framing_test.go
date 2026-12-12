@@ -130,7 +130,7 @@ func TestDecodeHostRegistration(t *testing.T) {
 	}
 	want := HostRegistration{
 		DatabaseID: "db-1", Name: "Films", Dialect: "sqlserver", DatabaseName: "films__2",
-		TargetGeneration: 2, Claimable: true,
+		TargetGeneration: 2,
 	}
 	if got := assigned.Registrations[0]; got != want {
 		t.Fatalf("registration = %+v, want %+v", got, want)

@@ -306,7 +306,7 @@ func TestHostEnsureStartsOverWhenTheTargetChanged(t *testing.T) {
 	runner.children["db-1"] = &managedChild{cancel: func() { close(stopped) }, done: stopped}
 
 	runner.ensure(framing.HostRegistration{
-		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1, Claimable: true,
+		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1,
 	})
 
 	select {
@@ -335,7 +335,7 @@ func TestHostEnsureStartsOverWhenTheTargetChanged(t *testing.T) {
 	// The same generation again is the profile's own target: no new claim.
 	logged.Reset()
 	runner.ensure(framing.HostRegistration{
-		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1, Claimable: true,
+		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1,
 	})
 	if claims.Load() != 1 || strings.Contains(logged.String(), "changed") {
 		t.Errorf("claims = %d, log = %q", claims.Load(), logged.String())
@@ -430,7 +430,7 @@ func TestRetargetedSyncIsStartedOverOnce(t *testing.T) {
 	}))
 	managedTarget(t, runner, 0)
 	found := retarget{from: 0, reg: framing.HostRegistration{
-		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1, Claimable: true,
+		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1,
 	}}
 
 	runner.retargets = []retarget{found}
@@ -492,7 +492,7 @@ func TestHostControlLoopStartsARetargetedSyncOver(t *testing.T) {
 	managedTarget(t, runner, 0)
 	// What a child leaves behind when its re-claim names another target.
 	runner.retargets = []retarget{{from: 0, reg: framing.HostRegistration{
-		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1, Claimable: true,
+		DatabaseID: "db-1", Name: "Films", Dialect: "postgres", TargetGeneration: 1,
 	}}}
 	runner.wake <- struct{}{}
 
@@ -586,7 +586,7 @@ func TestHostFollowsAChangeOfTarget(t *testing.T) {
 				t.Helper()
 				runner.ensure(framing.HostRegistration{
 					DatabaseID: "db-1", Name: "Films", Dialect: server.dialect,
-					TargetGeneration: frameGeneration, Claimable: true,
+					TargetGeneration: frameGeneration,
 				})
 				runner.wg.Wait() // the sync loop ends on its revoked credential
 			}

@@ -195,7 +195,7 @@ func TestPumpAnswersQueriesWhileAWindowApplies(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		defer ws.CloseNow()
+		defer func() { _ = ws.CloseNow() }()
 		serverDone <- func() error {
 			ctx := r.Context()
 			_, hello, err := ws.Read(ctx)

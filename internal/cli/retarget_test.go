@@ -171,6 +171,43 @@ func TestHealProfileFillsOnlyWhatIsMissing(t *testing.T) {
 	}
 }
 
+// --- default server ---------------------------------------------------------
+
+// Without --server, 'pair' and 'host pair' reach the default server and record
+// it in the pairing, as they would a server named on the command line.
+func TestPairingReachesTheDefaultServerWithoutTheFlag(t *testing.T) {
+	if defaultServerURL != "https://entityenricher.ai" {
+		t.Fatalf("default server = %q", defaultServerURL)
+	}
+	isolateConfig(t)
+	var generation atomic.Int64
+	server := fakeServer(t, map[string]func() (int, string){
+		"exchange":      exchangeAt("postgres", &generation),
+		"host-exchange": hostExchangeOK,
+	})
+	shipped := defaultServerURL
+	defaultServerURL = server
+	t.Cleanup(func() { defaultServerURL = shipped })
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdPair([]string{"token-1"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pair exit %d: %s", code, stderr.String())
+	}
+	if cfg, _, _ := profileState(t); cfg.ServerURL != server {
+		t.Errorf("pair recorded server %q, want %q", cfg.ServerURL, server)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	// The rights check cannot reach the database: unknown, so not blocking.
+	if code := cmdHostPair([]string{"--dsn", unreachableBaseDSN, "eeh_1"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("host pair exit %d: %s", code, stderr.String())
+	}
+	if _, err := config.LoadHost(server); err != nil {
+		t.Errorf("host pair recorded no pairing with %s: %v", server, err)
+	}
+}
+
 // --- host pair --------------------------------------------------------------
 
 func TestHostPairRefusesASecondDatabaseTypePerServer(t *testing.T) {

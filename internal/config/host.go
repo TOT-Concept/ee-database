@@ -177,7 +177,7 @@ func SaveHost(cfg *HostConfig, refreshToken, baseDSN, adminDSN string) error {
 
 // ErrHostNotPaired is returned when no matching host pairing exists.
 var ErrHostNotPaired = errors.New(
-	"this machine is not paired as a sync host; run 'ee-database host pair --server URL --dsn BASE_DSN <token>' first")
+	"this machine is not paired as a sync host; run 'ee-database host pair --dsn BASE_DSN <token>' first")
 
 func loadPairingDir(p string) (*HostPairing, error) {
 	cfgBytes, err := os.ReadFile(filepath.Join(p, configFileName))

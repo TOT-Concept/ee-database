@@ -2,7 +2,7 @@
 //
 // Subcommands:
 //
-//	ee-database pair --server URL [refresh-token]
+//	ee-database pair [--server URL] [refresh-token]
 //	ee-database run [--database NAME|ID | --all] [--dsn DSN] [--save-dsn] [--skip-bootstrap] [--create-missing] [--queries MODE] [--verbose]
 //	ee-database status [--database NAME|ID]
 //	ee-database disconnect [--database NAME|ID]
@@ -46,6 +46,11 @@ import (
 // Version aliases the sync package's release version (single source, so the
 // hello-frame agent string can never drift from the CLI banner again).
 const Version = eesync.Version
+
+// defaultServerURL is the server 'pair' and 'host pair' reach when --server is
+// not given: the hosted Entity Enricher. A variable so tests can point it at a
+// fake server.
+var defaultServerURL = "https://entityenricher.ai"
 
 // Run dispatches to the appropriate subcommand. Returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -93,11 +98,11 @@ Source:   https://github.com/TOT-Concept/ee-database
 License:  MIT
 
 Usage:
-  ee-database pair --server URL                  Pair via the browser (recommended)
-  ee-database pair --server URL <refresh-token>  Pair with a token from the Databases page
+  ee-database pair                               Pair via the browser (recommended)
+  ee-database pair <refresh-token>               Pair with a token from the Databases page
   ee-database run --dsn DSN                      Connect and apply deltas (default)
   ee-database run --all                          Sync every paired database (saved DSNs)
-  ee-database host pair --server URL --dsn DSN <token>
+  ee-database host pair --dsn DSN <token>
                                                  Pair this machine as a managed sync host
                                                  (one pairing and one database type per
                                                  server; repeatable against several
@@ -109,6 +114,10 @@ Usage:
   ee-database status                             Show pairing state (all profiles)
   ee-database disconnect                         Forget one pairing's local credentials
   ee-database version                            Print version
+
+Pair flags (pair / host pair):
+  --server URL       Entity Enricher server to pair with
+                     (default https://entityenricher.ai)
 
 Selection flags (run / status / disconnect):
   --database NAME|ID Select a pairing when several databases are paired.
@@ -173,7 +182,7 @@ func listProfilesOrExit(stderr io.Writer) ([]config.Profile, int) {
 	}
 	if len(profiles) == 0 {
 		fmt.Fprintln(stderr, "ee-database is not paired on this machine.")
-		fmt.Fprintln(stderr, "Run 'ee-database pair --server URL' first.")
+		fmt.Fprintln(stderr, "Run 'ee-database pair' first.")
 		return nil, 1
 	}
 	return profiles, -1
@@ -442,16 +451,11 @@ func connectTarget(ctx context.Context, t *target, createMissing bool, adminDSN 
 func cmdPair(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	server := fs.String("server", "", "Server base URL (e.g. https://entityenricher.ai)")
+	server := fs.String("server", defaultServerURL, "Server base URL")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	serverURL := strings.TrimSpace(*server)
-	if serverURL == "" {
-		fmt.Fprintln(stderr, "pair: --server is required (e.g. --server https://entityenricher.ai)")
-		return 2
-	}
-	c := newAuthClient(serverURL)
+	c := newAuthClient(strings.TrimSpace(*server))
 	if fs.NArg() == 0 {
 		return runDeviceCodePair(c, stdout, stderr)
 	}
@@ -476,7 +480,7 @@ func runManualPair(c *auth.Client, refreshToken string, stdout, stderr io.Writer
 		return 1
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "pair: failed to validate refresh token: %v\n", err)
+		fmt.Fprintf(stderr, "pair: %s did not accept the refresh token: %v\n", c.BaseURL, err)
 		return 1
 	}
 	return persistPairing(
@@ -539,7 +543,7 @@ func runDeviceCodePair(c *auth.Client, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "pair: the user cancelled the pairing in the browser.")
 			return 1
 		case "expired":
-			fmt.Fprintln(stderr, "pair: the pairing expired. Run 'ee-database pair --server ...' again.")
+			fmt.Fprintln(stderr, "pair: the pairing expired. Run the same command again.")
 			return 1
 		case "not_found":
 			fmt.Fprintln(stderr, "pair: server lost track of the pairing. Try again.")
@@ -637,7 +641,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if len(profiles) == 0 {
-		fmt.Fprintln(stdout, "Not paired. Run 'ee-database pair --server URL' to pair this machine.")
+		fmt.Fprintln(stdout, "Not paired. Run 'ee-database pair' to pair this machine.")
 		return 0
 	}
 	if *database != "" {

@@ -75,7 +75,7 @@ ln -sfn "$PWD/tmp/ee-database" ~/.local/bin/ee-database   # ensure ~/.local/bin 
 #    schema, choose PostgreSQL or SQL Server, then publish the schema from its Model tab
 
 # 2. Pair this machine (opens the browser to pick that database sync)
-ee-database pair --server https://entityenricher.ai
+ee-database pair
 
 # 3. Run it next to your database, with the DSN of the sync's type:
 #    PostgreSQL
@@ -91,7 +91,11 @@ when nothing answers, user and password when the login is refused, the database
 when it does not exist. Once connected, it offers to save the DSN.
 
 Alternatively, issue a token on the Databases page (Sync client → Pair a client)
-and paste it: `ee-database pair --server https://entityenricher.ai <refresh-token>`.
+and paste it: `ee-database pair <refresh-token>`.
+
+`pair` and `host pair` reach `https://entityenricher.ai` unless `--server URL`
+names another Entity Enricher server. Before 1.9.0 the flag had no default and
+was required.
 
 If the target database does not exist yet, add `--create-missing` to the `run`
 command: the client creates it with the DSN's own credentials before syncing.
@@ -231,15 +235,15 @@ It also reports the bootstrap snapshot's table inventory and apply time.
 
 | Command | Purpose |
 |---|---|
-| `pair --server URL` | Browser-confirmed device-code pairing |
-| `pair --server URL <token>` | Pair with a token from the Databases page |
+| `pair [--server URL]` | Browser-confirmed device-code pairing (`--server` defaults to `https://entityenricher.ai`) |
+| `pair [--server URL] <token>` | Pair with a token from the Databases page |
 | `run --dsn DSN [--save-dsn] [--skip-bootstrap]` | Connect and apply deltas |
 | `run … --create-missing` | Create the target database first when it does not exist |
 | `run … --create-missing --admin-dsn DSN` | Also create the target DSN's missing login via an admin connection (never stored) |
 | `run --all` | Sync every paired database concurrently (each needs a saved DSN) |
 | `run … --verbose` / `host run … --verbose` | Log every delta's write shape and timing, not just the per-window summary |
 | `run … --queries off\|read\|write` / `host run … --queries …` | What Entity Enricher may do with the replica through this client (default `write`); see [Queries from Entity Enricher](#queries-from-entity-enricher) |
-| `host pair --server URL --dsn BASE_DSN [--admin-dsn DSN] <token>` | Pair this machine as a managed sync host (token from the Sync hosts dialog — the "Sync hosts" toolbar button on the Database Sync page); one pairing per server, so several backends can be paired side by side. The base DSN's scheme (`postgres://` or `sqlserver://`) is the database type the host serves |
+| `host pair [--server URL] --dsn BASE_DSN [--admin-dsn DSN] <token>` | Pair this machine as a managed sync host (token from the Sync hosts dialog — the "Sync hosts" toolbar button on the Database Sync page); one pairing per server, so several backends can be paired side by side. The base DSN's scheme (`postgres://` or `sqlserver://`) is the database type the host serves |
 | `host run [--server URL]` | Managed mode: auto-claim, create and sync every database sync assigned to this host — every paired server at once, or one with `--server` |
 | `host status` / `host disconnect [--server URL]` | Show / forget host pairings (`--server` picks one when several servers are paired) |
 | `status` | Show pairing state (all paired databases) |
@@ -265,7 +269,7 @@ credential it claimed.
 ```bash
 # 1. Register a host on the Database Sync page ("Sync hosts" toolbar button →
 #    Add host) — the one-time token is shown embedded in this command:
-ee-database host pair --server https://entityenricher.ai \
+ee-database host pair \
   --dsn "postgres://ee_replica:secret@dbserver:5432/" \
   --admin-dsn "postgres://postgres:admin@dbserver:5432/postgres" <token>
 
@@ -277,7 +281,7 @@ A SQL Server host is paired with a `sqlserver://` base DSN, without the
 `database` parameter:
 
 ```bash
-ee-database host pair --server https://entityenricher.ai \
+ee-database host pair \
   --dsn "sqlserver://ee_replica:Secret_123@dbserver:1433" \
   --admin-dsn "sqlserver://sa:Admin_123@dbserver:1433" <token>
 ```

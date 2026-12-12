@@ -270,7 +270,7 @@ func ClearProfileDSN(key string) error {
 }
 
 // ErrNotPaired is returned by LoadProfile when the profile does not exist.
-var ErrNotPaired = errors.New("ee-database is not paired on this machine; run 'ee-database pair --server URL' first")
+var ErrNotPaired = errors.New("ee-database is not paired on this machine; run 'ee-database pair' first")
 
 // LoadProfile reads one profile's config and refresh token.
 func LoadProfile(key string) (*Config, string, error) {

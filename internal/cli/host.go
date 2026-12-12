@@ -4,7 +4,7 @@ package cli
 // database sync assigned to it is claimed, provisioned and synced
 // automatically.
 //
-//	ee-database host pair --server URL --dsn BASE_DSN [--admin-dsn DSN] [--skip-preflight] <token>
+//	ee-database host pair [--server URL] --dsn BASE_DSN [--admin-dsn DSN] [--skip-preflight] <token>
 //	ee-database host run [--server URL] [--queries MODE] [--verbose]
 //	ee-database host status
 //	ee-database host disconnect [--server URL]
@@ -69,7 +69,7 @@ func printHostHelp(w io.Writer) {
 	fmt.Fprint(w, `ee-database host — managed mode: pair this machine once per server, sync every assigned database
 
 Usage:
-  ee-database host pair --server URL --dsn BASE_DSN [flags] <token>
+  ee-database host pair --dsn BASE_DSN [flags] <token>
   ee-database host run [--server URL] [--queries MODE] [--verbose]
                                 Connect the control plane(s) and sync every assigned
                                 database. One pairing per server may exist; without
@@ -80,7 +80,8 @@ Usage:
                                 --server is required when several servers are paired.
 
 Pair flags:
-  --server URL       Entity Enricher base URL (e.g. https://entityenricher.ai)
+  --server URL       Entity Enricher server to pair with
+                     (default https://entityenricher.ai)
   --dsn DSN          Base server DSN, NO database name:
                        postgres://ee_replica:pw@localhost:5432/
                        sqlserver://ee_replica:pw@localhost:1433
@@ -114,7 +115,7 @@ toolbar button) → Add host — and is shown once.
 func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("host pair", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	server := fs.String("server", "", "Server base URL")
+	server := fs.String("server", defaultServerURL, "Server base URL")
 	dsn := fs.String("dsn", "", "Base server DSN (no database name)")
 	adminDSN := fs.String("admin-dsn", "", "Optional provisioning DSN")
 	skipPreflight := fs.Bool("skip-preflight", false, "Pair even when the rights check fails")
@@ -125,9 +126,6 @@ func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 	baseDSN := strings.TrimSpace(*dsn)
 	admin := strings.TrimSpace(*adminDSN)
 	switch {
-	case serverURL == "":
-		fmt.Fprintln(stderr, "host pair: --server is required")
-		return 2
 	case baseDSN == "":
 		fmt.Fprintln(stderr, "host pair: --dsn is required (base server DSN, no database name)")
 		return 2
@@ -172,7 +170,7 @@ func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	resp, err := c.HostExchange(ctx, fs.Arg(0))
 	if err != nil {
-		fmt.Fprintf(stderr, "host pair: failed to validate token: %v\n", err)
+		fmt.Fprintf(stderr, "host pair: %s did not accept the token: %v\n", c.BaseURL, err)
 		return 1
 	}
 

@@ -27,20 +27,10 @@ func lockDir(dir string) (func(), error) {
 		0, 1, 0, ol)
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf(
-			"another ee-database process is already running this sync")
+		return nil, errRunning
 	}
 	return func() {
 		_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, ol)
 		f.Close()
 	}, nil
-}
-
-// LockProfile locks one paired database's profile directory.
-func LockProfile(key string) (func(), error) {
-	p, err := ProfileDir(key)
-	if err != nil {
-		return nil, err
-	}
-	return lockDir(p)
 }

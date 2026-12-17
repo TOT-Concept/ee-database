@@ -185,7 +185,7 @@ func (d *cancellingDriver) Snapshot(ctx context.Context, db *sql.DB, script stri
 // Query frames are answered while a window holds the pump — here a
 // re-bootstrap that only returns once the answer arrived — and a frame type
 // this release does not know is skipped without dropping the connection. The
-// hello announces the --queries mode.
+// hello announces the --app-access mode.
 func TestPumpAnswersQueriesWhileAWindowApplies(t *testing.T) {
 	release := make(chan struct{})
 	serverDone := make(chan error, 1)
@@ -219,7 +219,7 @@ func TestPumpAnswersQueriesWhileAWindowApplies(t *testing.T) {
 				return err
 			}
 			close(release) // the window was still applying when the answer came
-			want := `{"type":"query_error","id":"q-1","message":"queries are turned off on this client (--queries=off)"}`
+			want := `{"type":"query_error","id":"q-1","message":"queries are turned off on this client (--app-access=off)"}`
 			if string(answer) != want {
 				return errors.New("answer " + string(answer))
 			}

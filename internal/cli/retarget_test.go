@@ -224,7 +224,7 @@ func TestHostPairRefusesASecondDatabaseTypePerServer(t *testing.T) {
 	}, &stdout, &stderr)
 	want := "host pair: this machine is already paired with " + server + ` as a PostgreSQL host ("laptop"). ` +
 		"One pairing serves one database type per server; run " +
-		"'ee-database host disconnect --server " + server + "' first.\n"
+		"'ee-database host unpair --server " + server + "' first.\n"
 	if code != 1 || stderr.String() != want {
 		t.Errorf("exit %d, stderr %q, want %q", code, stderr.String(), want)
 	}
@@ -325,7 +325,7 @@ func TestHostEnsureStartsOverWhenTheTargetChanged(t *testing.T) {
 		"Films: the target database changed — claiming it afresh",
 		"stopping db-1: target database changed",
 		`claimed Films → local database "films__1"`,
-		"Films: create-missing:", // the database server of this test does not exist
+		"Films: cannot create the database:", // the database server of this test does not exist
 	} {
 		if !strings.Contains(logged.String(), want) {
 			t.Errorf("log = %q, want %q in it", logged.String(), want)

@@ -23,7 +23,7 @@ import (
 	"github.com/TOT-Concept/ee-database/internal/framing"
 )
 
-// Mode is the --queries setting the client announces in its hello.
+// Mode is the --app-access setting the client announces in its hello.
 type Mode string
 
 const (
@@ -36,7 +36,7 @@ const (
 	Write Mode = "write"
 )
 
-// ParseMode reads the --queries flag.
+// ParseMode reads the --app-access option.
 func ParseMode(s string) (Mode, error) {
 	switch m := Mode(s); m {
 	case Off, Read, Write:
@@ -53,8 +53,8 @@ const maxOpenConns = 4
 // inbound frame limit is 256 KiB.
 const maxFrameBytes = 192 << 10
 
-// offMessage answers a query frame on a client run with --queries=off.
-const offMessage = "queries are turned off on this client (--queries=off)"
+// offMessage answers a query frame on a client run with --app-access=off.
+const offMessage = "queries are turned off on this client (--app-access=off)"
 
 // The causes a query context ends with, besides the connection closing.
 var (

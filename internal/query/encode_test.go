@@ -171,7 +171,7 @@ func TestStreamFlushOfNothing(t *testing.T) {
 	}
 }
 
-// A client run with --queries=off answers every query with the same error.
+// A client run with --app-access=off answers every query with the same error.
 func TestOffAnswersEveryQuery(t *testing.T) {
 	e, err := New(nil, "", Off)
 	if err != nil {
@@ -188,7 +188,7 @@ func TestOffAnswersEveryQuery(t *testing.T) {
 	e.Start(context.Background(), framing.Query{ID: "q", SQL: "SELECT 1", Mode: "read"}, send)
 	e.Wait()
 	want := framing.QueryError{Type: "query_error", ID: "q",
-		Message: "queries are turned off on this client (--queries=off)"}
+		Message: "queries are turned off on this client (--app-access=off)"}
 	if len(got) != 1 || got[0] != want {
 		t.Errorf("frames = %#v", got)
 	}

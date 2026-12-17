@@ -257,7 +257,7 @@ func LoadHosts() ([]*HostPairing, error) {
 
 // ClearHost removes one server's host pairing. Per-database profiles it
 // claimed stay — their credentials are revoked server-side when the host is
-// revoked, so the leftovers are inert; 'disconnect' on each removes them.
+// revoked, so the leftovers are inert; 'unpair' on each removes them.
 func ClearHost(serverURL string) error {
 	if err := migrateLegacyHost(); err != nil {
 		return err

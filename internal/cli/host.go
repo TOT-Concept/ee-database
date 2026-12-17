@@ -5,22 +5,20 @@ package cli
 // automatically.
 //
 //	ee-database host pair [--server URL] --dsn BASE_DSN [--admin-dsn DSN] [--skip-preflight] <token>
-//	ee-database host run [--server URL] [--queries MODE] [--verbose]
-//	ee-database host status
-//	ee-database host disconnect [--server URL]
+//	ee-database host run [--server URL] [--app-access MODE] [--verbose]
+//	ee-database host unpair [--server URL]
 //
 // A machine can hold one pairing per server (dev + prod, staging + prod), and
 // a pairing serves one database type, the one its base DSN names; `host run` runs them all — per pairing,
 // one control-plane WebSocket (assignment events + host preflight) and one
 // ordinary per-database data-plane loop per claimed sync. Managed mode is a
 // profile factory: a claim ends by writing exactly the profile a human creates
-// with `pair` + `run --save-dsn`, so everything downstream is the same code.
+// with `pair` + `run --dsn`, so everything downstream is the same code.
 
 import (
 	"context"
 	"database/sql"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -51,88 +49,36 @@ func cmdHost(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 		return cmdHostPair(args[1:], stdout, stderr)
 	case "run":
 		return cmdHostRun(args[1:], stdout, stderr, logger)
-	case "status":
-		return cmdHostStatus(stdout, stderr)
-	case "disconnect":
-		return cmdHostDisconnect(args[1:], stdout, stderr)
+	case "unpair":
+		return cmdHostUnpair(args[1:], stdout, stderr)
 	case "help", "--help", "-h":
 		printHostHelp(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "unknown host command %q\n\n", args[0])
-		printHostHelp(stderr)
-		return 2
+		return unknownCommand(stderr, "host ", args[0], hostCommandNames)
 	}
-}
-
-func printHostHelp(w io.Writer) {
-	fmt.Fprint(w, `ee-database host — managed mode: pair this machine once per server, sync every assigned database
-
-Usage:
-  ee-database host pair --dsn BASE_DSN [flags] <token>
-  ee-database host run [--server URL] [--queries MODE] [--verbose]
-                                Connect the control plane(s) and sync every assigned
-                                database. One pairing per server may exist; without
-                                --server every pairing runs.
-  ee-database host status       Show all host pairings
-  ee-database host disconnect [--server URL]
-                                Forget one host pairing (revoke server-side in the UI).
-                                --server is required when several servers are paired.
-
-Pair flags:
-  --server URL       Entity Enricher server to pair with
-                     (default https://entityenricher.ai)
-  --dsn DSN          Base server DSN, NO database name:
-                       postgres://ee_replica:pw@localhost:5432/
-                       sqlserver://ee_replica:pw@localhost:1433
-                     Its scheme names the database type the host serves. One
-                     pairing serves one database type per server: database syncs
-                     of the other type are skipped, and pairing the same server
-                     with the other type needs 'host disconnect' first.
-                     Stored locally (0600); never sent to the server. Each assigned
-                     registration derives its own DSN from it + the server-suggested
-                     snake_cased name (override per registration via database_names
-                     in the host config.json).
-  --admin-dsn DSN    Optional provisioning connection (creates databases and the
-                     base DSN's login), used only when creating databases; never
-                     stored server-side.
-  --skip-preflight   Pair even when the provisioning-rights check fails.
-
-Run flags:
-  --server URL       Run only the pairing with this server.
-  --queries MODE     What the interface may do with the replicas: off, read or
-                     write (default). A query is read-only in every mode; see
-                     'ee-database help' for what each mode means.
-  --verbose          Log every delta's write shape and timing.
-
-The token comes from the Sync hosts dialog (Database Sync page → "Sync hosts"
-toolbar button) → Add host — and is shown once.
-`)
 }
 
 // === host pair ===============================================================
 
 func cmdHostPair(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("host pair", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	server := fs.String("server", defaultServerURL, "Server base URL")
-	dsn := fs.String("dsn", "", "Base server DSN (no database name)")
-	adminDSN := fs.String("admin-dsn", "", "Optional provisioning DSN")
-	skipPreflight := fs.Bool("skip-preflight", false, "Pair even when the rights check fails")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	fs := newFlagSet("host pair")
+	server := fs.String("server", defaultServerURL, "")
+	dsn := fs.String("dsn", "", "")
+	adminDSN := fs.String("admin-dsn", "", "")
+	skipPreflight := fs.Bool("skip-preflight", false, "")
+	tokens, code := parseArgs(fs, args, 1, "takes one token", stdout, stderr)
+	if code >= 0 {
+		return code
 	}
 	serverURL := strings.TrimSpace(*server)
 	baseDSN := strings.TrimSpace(*dsn)
 	admin := strings.TrimSpace(*adminDSN)
 	switch {
 	case baseDSN == "":
-		fmt.Fprintln(stderr, "host pair: --dsn is required (base server DSN, no database name)")
-		return 2
-	case fs.NArg() != 1:
-		fmt.Fprintln(stderr, "host pair: exactly one <token> argument is required "+
-			"(issued on the Database Sync page, Sync hosts card)")
-		return 2
+		return usageError(fs, stderr, "--dsn is required: the connection string of your database server, without a database name")
+	case len(tokens) == 0:
+		return usageError(fs, stderr, "the token is missing: it comes from the Database Sync page (Sync hosts → Add host)")
 	}
 	// Before the token is spent: a base DSN no driver can derive a database
 	// DSN from would pair a host that can serve nothing.
@@ -160,7 +106,7 @@ func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 		if served, err := apply.For(prev.Config.Dialect); err == nil && served.Dialect() != driver.Dialect() {
 			fmt.Fprintf(stderr, "host pair: this machine is already paired with %s as a %s host (%q). "+
 				"One pairing serves one database type per server; run "+
-				"'ee-database host disconnect --server %s' first.\n",
+				"'ee-database host unpair --server %s' first.\n",
 				c.BaseURL, served.Label(), prev.Config.HostName, c.BaseURL)
 			return 1
 		}
@@ -168,7 +114,7 @@ func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	resp, err := c.HostExchange(ctx, fs.Arg(0))
+	resp, err := c.HostExchange(ctx, tokens[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "host pair: %s did not accept the token: %v\n", c.BaseURL, err)
 		return 1
@@ -201,7 +147,7 @@ func cmdHostPair(args []string, stdout, stderr io.Writer) int {
 		ServerURL: c.BaseURL,
 		Dialect:   driver.Dialect(),
 	}
-	if err := config.SaveHost(cfg, fs.Arg(0), baseDSN, admin); err != nil {
+	if err := config.SaveHost(cfg, tokens[0], baseDSN, admin); err != nil {
 		fmt.Fprintf(stderr, "host pair: save: %v\n", err)
 		return 1
 	}
@@ -237,53 +183,27 @@ func checkBaseDSN(driver apply.Driver, baseDSN string) error {
 	return db.Close()
 }
 
-// === host status / disconnect ===============================================
+// === host unpair ============================================================
 
-func cmdHostStatus(stdout, stderr io.Writer) int {
-	pairings, err := config.LoadHosts()
-	if err != nil {
-		fmt.Fprintf(stderr, "host status: %v\n", err)
-		return 1
-	}
-	if len(pairings) == 0 {
-		fmt.Fprintln(stdout, "Not paired as a sync host. Run 'ee-database host pair' first.")
-		return 0
-	}
-	for _, p := range pairings {
-		cfg := p.Config
-		dir, _ := config.HostPairingDir(cfg.ServerURL)
-		fmt.Fprintf(stdout, "Sync host %q (%s) @ %s\n", cfg.HostName, cfg.Dialect, cfg.ServerURL)
-		fmt.Fprintf(stdout, "  state dir     %s\n", dir)
-		fmt.Fprintf(stdout, "  base dsn      saved (%d chars)\n", len(p.BaseDSN))
-		fmt.Fprintf(stdout, "  admin dsn     %v\n", p.AdminDSN != "")
-		fmt.Fprintf(stdout, "  token len     %d (hidden)\n", len(p.Refresh))
-		if len(cfg.DatabaseNames) > 0 {
-			fmt.Fprintf(stdout, "  name overrides %v\n", cfg.DatabaseNames)
-		}
-	}
-	return 0
-}
-
-func cmdHostDisconnect(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("host disconnect", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	server := fs.String("server", "", "Server URL of the pairing to forget")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func cmdHostUnpair(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("host unpair")
+	server := fs.String("server", "", "")
+	if _, code := parseArgs(fs, args, 0, "takes no argument: name a server with --server", stdout, stderr); code >= 0 {
+		return code
 	}
 	pairings, err := config.LoadHosts()
 	if err != nil {
-		fmt.Fprintf(stderr, "host disconnect: %v\n", err)
+		fmt.Fprintf(stderr, "host unpair: %v\n", err)
 		return 1
 	}
 	if len(pairings) == 0 {
-		fmt.Fprintln(stdout, "Not paired as a sync host — nothing to disconnect.")
+		fmt.Fprintln(stdout, "This machine is not paired as a sync host.")
 		return 0
 	}
 	target := strings.TrimSpace(*server)
 	if target == "" {
 		if len(pairings) > 1 {
-			fmt.Fprintln(stderr, "host disconnect: several servers are paired; pick one with --server:")
+			fmt.Fprintln(stderr, "host unpair: several servers are paired; pick one with --server:")
 			for _, p := range pairings {
 				fmt.Fprintf(stderr, "  %s\n", p.Config.ServerURL)
 			}
@@ -293,34 +213,33 @@ func cmdHostDisconnect(args []string, stdout, stderr io.Writer) int {
 	}
 	normalized := newAuthClient(target).BaseURL
 	if _, err := config.LoadHost(normalized); errors.Is(err, config.ErrHostNotPaired) {
-		fmt.Fprintf(stderr, "host disconnect: no pairing with %s\n", normalized)
+		fmt.Fprintf(stderr, "host unpair: no pairing with %s\n", normalized)
 		return 1
 	}
 	if err := config.ClearHost(normalized); err != nil {
-		fmt.Fprintf(stderr, "host disconnect: %v\n", err)
+		fmt.Fprintf(stderr, "host unpair: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "✓ Host pairing with %s removed locally.\n", normalized)
-	fmt.Fprintln(stdout, "  Note: revoke the host on the Database Sync page to fully disable")
-	fmt.Fprintln(stdout, "  this machine's access (that also revokes its claimed credentials).")
+	fmt.Fprintf(stdout, "✓ This machine is no longer a sync host for %s.\n", normalized)
+	fmt.Fprintln(stdout, "  Its databases are not touched. To cut this machine's access, also revoke the")
+	fmt.Fprintln(stdout, "  host on the Database Sync page (Sync hosts).")
 	return 0
 }
 
 // === host run ================================================================
 
 func cmdHostRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
-	fs := flag.NewFlagSet("host run", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	server := fs.String("server", "", "Only run the pairing with this server URL")
-	verbose := fs.Bool("verbose", false, "Log each delta's write shape and timing")
-	queriesFlag := fs.String("queries", string(query.Write), "Server queries on the replicas: off, read or write")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	fs := newFlagSet("host run")
+	server := fs.String("server", "", "")
+	verbose := fs.Bool("verbose", false, "")
+	appAccess := fs.String("app-access", string(query.Write), "")
+	if _, code := parseArgs(fs, args, 0, "takes no argument: it syncs every database assigned to this machine",
+		stdout, stderr); code >= 0 {
+		return code
 	}
-	queries, err := query.ParseMode(*queriesFlag)
+	queries, err := query.ParseMode(*appAccess)
 	if err != nil {
-		fmt.Fprintf(stderr, "host run: --queries: %v\n", err)
-		return 2
+		return usageError(fs, stderr, fmt.Sprintf("--app-access: %v", err))
 	}
 	var pairings []*config.HostPairing
 	if s := strings.TrimSpace(*server); s != "" {
@@ -463,7 +382,7 @@ type hostRunner struct {
 	logPrefix string // "[slug] " when several pairings run in one process
 	stdout    io.Writer
 	verbose   bool       // --verbose, handed to every managed child's apply log
-	queries   query.Mode // --queries, handed to every managed child
+	queries   query.Mode // --app-access, handed to every managed child
 
 	mu       sync.Mutex
 	children map[string]*managedChild
@@ -803,7 +722,7 @@ func (r *hostRunner) ensure(reg framing.HostRegistration) {
 
 	ensured, err := r.driver.EnsureDatabase(r.ctx, dsn, r.adminDSN)
 	if err != nil {
-		r.fail(r.logger, reg.DatabaseID, "create_database", "%s: create-missing: %v", reg.Name, err)
+		r.fail(r.logger, reg.DatabaseID, "create_database", "%s: cannot create the database: %v", reg.Name, err)
 		unlock()
 		return
 	}

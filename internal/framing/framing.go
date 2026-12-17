@@ -23,7 +23,7 @@ type Hello struct {
 // does not know a capability ignores it, and the server never uses one the
 // client did not announce.
 type Capabilities struct {
-	// Queries is the client's --queries mode: "off" | "read" | "write". The
+	// Queries is the client's --app-access mode: "off" | "read" | "write". The
 	// raw SQL of a query frame is read-only whatever the mode; it tells the
 	// server whether the interface may offer write features (which travel as
 	// entity deltas, never as query frames). "off" answers every query frame
@@ -140,7 +140,7 @@ type Pong struct {
 }
 
 // Query asks the client to run, or only to validate, one SQL statement on its
-// replica. The client runs it read-only whatever its --queries mode.
+// replica. The client runs it read-only whatever its --app-access mode.
 type Query struct {
 	Type string `json:"type"` // "query"
 	ID   string `json:"id"`

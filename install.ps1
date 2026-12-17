@@ -175,11 +175,9 @@ if (-not $env:EE_DATABASE_NO_PATH) {
 
 Write-Host ""
 Write-Host "Next steps:"
-Write-Host "  1. Open https://entityenricher.ai → Databases → Sync client"
-Write-Host "  2. Pair a client and copy the pairing command, OR run:"
-Write-Host "       ee-database pair --server https://entityenricher.ai"
-Write-Host "  3. Then:"
-Write-Host "       ee-database run --dsn <target-database-dsn> --save-dsn --create-missing"
+Write-Host "  1. Create a database sync on the Database Sync page of Entity Enricher."
+Write-Host "  2. Pair this machine with it:  ee-database pair"
+Write-Host "  3. Start syncing:              ee-database run"
 if ($needsShellReload) {
     Write-Host ""
     Write-Host "WARN Open a new terminal so the updated PATH applies to other apps." -ForegroundColor Yellow

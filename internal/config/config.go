@@ -6,7 +6,7 @@
 //
 //	<root>/profiles/<database-id>/config.json
 //	<root>/profiles/<database-id>/token                (mode 0600)
-//	<root>/profiles/<database-id>/dsn                  (mode 0600, optional --save-dsn)
+//	<root>/profiles/<database-id>/dsn                  (mode 0600, once a run connected with it)
 //	<root>/profiles/<database-id>/lock                 (flock guard, one runner per profile)
 //	<root>/profiles/<database-id>/snapshot-failed.sql  (mode 0600, last snapshot that
 //	                                                    failed to apply; removed on success)

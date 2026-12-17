@@ -21,8 +21,8 @@ whichever the sync says — see [Target databases](#target-databases).
 - **Replay-safe** — every delta is an idempotent, revision-guarded upsert; if the
   client dies mid-batch, the batch is redelivered after its lease expires and
   re-applying converges to the same rows.
-- **Your DSN stays local** — the connection string is passed on the command line
-  or stored mode-600 on the machine; it is never sent anywhere.
+- **Your DSN stays local** — the connection string is stored mode-600 on the
+  machine; it is never sent anywhere.
 - **Quarantine on failure** — a SQL error rolls back the batch and reports the
   failing delta. The server then sets that enrichment's whole batch aside and
   re-sends the queue without it, so one bad row can no longer stall everything
@@ -77,21 +77,32 @@ ln -sfn "$PWD/tmp/ee-database" ~/.local/bin/ee-database   # ensure ~/.local/bin 
 # 2. Pair this machine (opens the browser to pick that database sync)
 ee-database pair
 
-# 3. Run it next to your database, with the DSN of the sync's type:
-#    PostgreSQL
-ee-database run --dsn "postgres://user:pass@localhost:5432/mydb" --save-dsn
-#    or SQL Server
-ee-database run --dsn "sqlserver://user:pass@localhost:1433?database=mydb" --save-dsn
+# 3. Run it on a machine that can reach your database
+ee-database run
 ```
 
-Run in a terminal without a DSN, `ee-database run` asks for its parts instead
-(host, port, user, hidden password, database) and tests the connection. When it
-fails, it says why and asks again for the parts at fault only: host and port
-when nothing answers, user and password when the login is refused, the database
-when it does not exist. Once connected, it offers to save the DSN.
+The first `run` asks for the connection (host, port, user, hidden password,
+database) and tests it. When it fails, it says why and asks again for the parts
+at fault only: host and port when nothing answers, user and password when the
+login is refused, the database when it does not exist. Once connected, it offers
+to save the connection.
 
-Alternatively, issue a token on the Databases page (Sync client → Pair a client)
-and paste it: `ee-database pair <refresh-token>`.
+Where nobody can answer (a service, a container), give the connection string of
+the sync's type instead:
+
+```bash
+ee-database run --dsn "postgres://user:pass@localhost:5432/mydb"
+ee-database run --dsn "sqlserver://user:pass@localhost:1433?database=mydb"
+```
+
+Once it connects, it is saved on the machine (mode 0600) and later runs need no
+`--dsn`. To keep it off the disk, pass it in the `EE_DATABASE_DSN` environment
+variable: it is then never saved.
+
+`ee-database <command> --help` shows the options and examples of each command.
+
+Alternatively, issue a token on the Database Sync page (Sync client → Pair a
+client) and paste it: `ee-database pair <token>`.
 
 `pair` and `host pair` reach `https://entityenricher.ai` unless `--server URL`
 names another Entity Enricher server. Before 1.9.0 the flag had no default and
@@ -103,7 +114,7 @@ The login then needs the server-level create right — `CREATEDB` on PostgreSQL
 (the client goes through the standard `postgres` maintenance database),
 `CREATE ANY DATABASE` on SQL Server (through `master`).
 
-When even the DSN's login does not exist yet, add `--admin-dsn` with an
+When even the DSN's login does not exist yet, use `--admin-dsn` instead, with an
 administrative connection: the client then bootstraps everything the target
 DSN names — the login (with the target DSN's password) when missing, and the
 database, which it hands to that login (owner on PostgreSQL, `db_owner` member
@@ -112,11 +123,11 @@ on SQL Server). The target DSN needs no create rights of its own in this mode:
 ```bash
 ee-database run \
   --dsn "postgres://ee_replica:secret@localhost:5432/my_replica" \
-  --create-missing --admin-dsn "postgres://postgres:admin@localhost:5432/postgres"
+  --admin-dsn "postgres://postgres:admin@localhost:5432/postgres"
 
 ee-database run \
   --dsn "sqlserver://ee_replica:Secret_123@localhost:1433?database=my_replica" \
-  --create-missing --admin-dsn "sqlserver://sa:Admin_123@localhost:1433"
+  --admin-dsn "sqlserver://sa:Admin_123@localhost:1433"
 ```
 
 The admin DSN is used only for this bootstrap — it is never stored. On SQL
@@ -128,7 +139,7 @@ that exists keeps the rights it has.
 
 On every run the client self-checks its login's provisioning rights — create
 database (from the catalog), DDL and DML (a create/insert/delete/drop probe
-table) — prints the result and reports it to the Databases page's Sync client
+table) — prints the result and reports it to the Database Sync page's Sync client
 card, so a missing grant is visible there before deltas fail to apply. On SQL
 Server it also checks the version and the database compatibility level
 (see [Target databases](#target-databases)); an older target is reported as
@@ -172,7 +183,7 @@ next publish or reconcile.
 ### Required database rights (SQL Server)
 
 Assuming the target database already exists, the login needs a user in it that
-is a member of `db_owner` — what `--create-missing --admin-dsn` sets up:
+is a member of `db_owner` — what `--admin-dsn` sets up:
 
 ```sql
 CREATE LOGIN [ee_replica] WITH PASSWORD = N'Secret_123';  -- once, if the login does not exist
@@ -233,22 +244,42 @@ It also reports the bootstrap snapshot's table inventory and apply time.
 
 ## Commands
 
+`DATABASE` is the name of the database sync, or its id; it is needed only when
+several are paired. Options go before or after it.
+
 | Command | Purpose |
 |---|---|
-| `pair [--server URL]` | Browser-confirmed device-code pairing (`--server` defaults to `https://entityenricher.ai`) |
-| `pair [--server URL] <token>` | Pair with a token from the Databases page |
-| `run --dsn DSN [--save-dsn] [--skip-bootstrap]` | Connect and apply deltas |
-| `run … --create-missing` | Create the target database first when it does not exist |
-| `run … --create-missing --admin-dsn DSN` | Also create the target DSN's missing login via an admin connection (never stored) |
-| `run --all` | Sync every paired database concurrently (each needs a saved DSN) |
+| `pair [--server URL]` | Pair with a database sync picked in the browser (`--server` defaults to `https://entityenricher.ai`) |
+| `pair <token> [--server URL]` | Pair with a token from the Database Sync page, for a machine without a browser |
+| `run [DATABASE]` | Copy the current data on the first run, then apply every change. Asks for the connection when none is saved |
+| `run … --dsn DSN` | Give the connection string directly; saved once it connects |
+| `run … --create-missing` | Create the target database first when it does not exist, with the DSN's own login |
+| `run … --admin-dsn DSN` | Create the missing database and the DSN's missing login through an admin connection (never stored) |
+| `run … --skip-bootstrap` | Do not copy the current data first, for a database that already holds it. Remembered for later runs; pairing again undoes it |
 | `run … --verbose` / `host run … --verbose` | Log every delta's write shape and timing, not just the per-window summary |
-| `run … --queries off\|read\|write` / `host run … --queries …` | What Entity Enricher may do with the replica through this client (default `write`); see [Queries from Entity Enricher](#queries-from-entity-enricher) |
-| `host pair [--server URL] --dsn BASE_DSN [--admin-dsn DSN] <token>` | Pair this machine as a managed sync host (token from the Sync hosts dialog — the "Sync hosts" toolbar button on the Database Sync page); one pairing per server, so several backends can be paired side by side. The base DSN's scheme (`postgres://` or `sqlserver://`) is the database type the host serves |
+| `run … --app-access off\|read\|write` / `host run … --app-access …` | What Entity Enricher may do with the replica through this client (default `write`); see [Queries from Entity Enricher](#queries-from-entity-enricher) |
+| `run --all` | Sync every paired database concurrently (each needs a saved connection) |
+| `status [DATABASE]` | Show the paired databases and the host pairings, and whether each is running |
+| `unpair [DATABASE]` | Forget a pairing on this machine: its token and saved connection (revoke server-side in the UI) |
+| `host pair --dsn BASE_DSN [--admin-dsn DSN] [--server URL] <token>` | Pair this machine as a managed sync host (token from the Sync hosts dialog — the "Sync hosts" toolbar button on the Database Sync page); one pairing per server, so several backends can be paired side by side. The base DSN's scheme (`postgres://` or `sqlserver://`) is the database type the host serves |
 | `host run [--server URL]` | Managed mode: auto-claim, create and sync every database sync assigned to this host — every paired server at once, or one with `--server` |
-| `host status` / `host disconnect [--server URL]` | Show / forget host pairings (`--server` picks one when several servers are paired) |
-| `status` | Show pairing state (all paired databases) |
-| `disconnect` | Forget one pairing's local credentials (revoke server-side in the UI) |
+| `host unpair [--server URL]` | Forget a host pairing (`--server` picks one when several servers are paired) |
+| `<command> --help` | Show the options and examples of a command |
 | `version` | Print version |
+
+### Coming from 1.x
+
+Version 2.0.0 renames commands and options; the pairings and saved connections
+of an earlier version are kept.
+
+| 1.x | 2.0.0 |
+|---|---|
+| `run --database NAME` (also `status`, `disconnect`) | `run NAME` |
+| `disconnect`, `host disconnect` | `unpair`, `host unpair` |
+| `host status` | `status`, which shows both |
+| `--dsn DSN --save-dsn` | `--dsn DSN` (or `EE_DATABASE_DSN` to not save it) |
+| `--create-missing --admin-dsn DSN` | `--admin-dsn DSN` |
+| `--queries MODE` | `--app-access MODE` |
 
 ## Managed host mode
 
@@ -293,14 +324,14 @@ ee-database host pair \
   --admin-dsn "sqlserver://sa:Admin_123@dbserver:1433" <token>
 ```
 
-`--admin-dsn` plays the same role as on `run --create-missing`: provisioning
+`--admin-dsn` plays the same role as on `run`: provisioning
 creates the target login and each claimed database through the admin
 connection, so the base DSN's login needs no create rights of its own. It is
 stored on this machine only (mode 0600) and never sent to Entity Enricher.
 Pairing preflights the rights of the login that will create the databases —
 the admin DSN's when given, else the base DSN's own — and fails fast when it
 may not, quoting the statement that grants the right (`--skip-preflight` to
-override; `host run` re-checks and reports to the Sync hosts card either way).
+override; `host run` re-checks and reports to the Sync hosts dialog either way).
 A base DSN that is not a `postgres://` or `sqlserver://` URL is refused before
 the token is used.
 
@@ -309,7 +340,7 @@ its base DSN, and a machine holds one pairing per Entity Enricher server. A
 database sync of the other type assigned to the host is skipped with a log
 line (Entity Enricher only auto-assigns syncs of the host's type). Pairing the
 same server again with the other type is refused until
-`ee-database host disconnect --server URL` forgets the first pairing: to serve
+`ee-database host unpair --server URL` forgets the first pairing: to serve
 both types for one server, pair a second machine, or a second user account on
 the same one.
 
@@ -319,15 +350,15 @@ Pair once per schema database — every pairing gets its own profile directory
 (`~/.config/ee-database/profiles/<database-id>/` on Linux, the OS config dir
 elsewhere), so pairing a second database never disturbs the first.
 
-When several databases are paired, `run`, `status` and `disconnect` accept
-`--database NAME|ID` to pick one. Without the flag, a terminal prompts with a
-numbered list; a non-interactive run (systemd, Docker, cron) fails with the
-list instead of hanging — pass `--database` there, or use `run --all`:
+When several databases are paired, `run`, `status` and `unpair` take the name of
+the database sync, or its id. Without it, `run` and `unpair` prompt with a
+numbered list on a terminal; a non-interactive run (systemd, Docker, cron) fails
+with the list instead of hanging — name the database there, or use `run --all`:
 
 ```bash
-# Save each DSN once…
-ee-database run --database analytics --dsn "postgres://…/analytics" --save-dsn
-ee-database run --database staging   --dsn "postgres://…/staging"   --save-dsn
+# Run each one once, so that its connection is saved…
+ee-database run analytics --dsn "postgres://…/analytics"
+ee-database run staging   --dsn "postgres://…/staging"
 
 # …then one process syncs both (log lines are prefixed per database)
 ee-database run --all
@@ -379,7 +410,7 @@ database, which is left as it is.
 
 - **Paired client** — `run` stops and asks to pair again. Pairing again
   discards the saved DSN, which names the previous database, and says so:
-  pass the new database's `--dsn` (with `--save-dsn`) on the next run.
+  give the new database's connection on the next run.
 - **Managed host** — nothing to do: the host claims the sync again and creates
   a new database for it, named after the sync plus the number of changes
   (`films`, then `films__1`). A `database_names` override in the host
@@ -428,7 +459,7 @@ query is one statement; its rows stream back in chunks, at most the number of
 rows the server asked for (it is told when there were more), and a query that
 runs too long times out or can be cancelled from the app.
 
-`--queries` (on `run` and `host run`) says what the interface may do:
+`--app-access` (on `run` and `host run`) says what the interface may do:
 
 | Mode | Meaning |
 |---|---|
@@ -452,7 +483,7 @@ applying deltas, and its transaction is always rolled back:
   that name). This guarantee is weaker than PostgreSQL's: it rests on that
   reading. The client's login still bounds what any statement can reach, so
   keep it to the replica's database; where no query may ever run, use
-  `--queries=off`.
+  `--app-access=off`.
 
 A query can also be only validated: PostgreSQL prepares it without executing
 it, SQL Server compiles it under `SET NOEXEC ON`.
@@ -471,7 +502,7 @@ it, SQL Server compiles it under `SET NOEXEC ON`.
 - Recommended: run against a dedicated database role scoped to the synced
   schema.
 - Queries the app sends run read-only and can be refused altogether with
-  `--queries=off` (see [Queries from Entity Enricher](#queries-from-entity-enricher)).
+  `--app-access=off` (see [Queries from Entity Enricher](#queries-from-entity-enricher)).
 
 ## License
 

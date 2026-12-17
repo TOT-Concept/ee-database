@@ -1,12 +1,6 @@
 // Package cli implements the ee-database command-line interface.
 //
-// Subcommands:
-//
-//	ee-database pair [--server URL] [refresh-token]
-//	ee-database run [--database NAME|ID | --all] [--dsn DSN] [--save-dsn] [--skip-bootstrap] [--create-missing] [--queries MODE] [--verbose]
-//	ee-database status [--database NAME|ID]
-//	ee-database disconnect [--database NAME|ID]
-//	ee-database version
+// help.go lists the commands and their options; args.go reads them.
 //
 // Pairings are stored one profile per schema database (internal/config); when
 // several profiles exist and none is selected, interactive runs prompt for one
@@ -18,13 +12,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,100 +65,20 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdHost(rest, stdout, stderr, logger)
 	case "status":
 		return cmdStatus(rest, stdout, stderr)
-	case "disconnect":
-		return cmdDisconnect(rest, stdout, stderr)
+	case "unpair":
+		return cmdUnpair(rest, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, "ee-database", Version)
 		return 0
 	case "help", "--help", "-h":
+		if cmd == "help" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			return Run(append(rest, "--help"), stdout, stderr) // help run = run --help
+		}
 		printHelp(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
-		printHelp(stderr)
-		return 2
+		return unknownCommand(stderr, "", cmd, commandNames)
 	}
-}
-
-func printHelp(w io.Writer) {
-	fmt.Fprintf(w, `ee-database %s — self-hosted apply client for Entity Enricher schema databases
-
-Receives enrichment delta batches over an outbound WebSocket, applies them to
-your own database and acknowledges. Your DSN never leaves this machine.
-Each paired schema database gets its own local profile, so one machine can
-sync several databases.
-
-Source:   https://github.com/TOT-Concept/ee-database
-License:  MIT
-
-Usage:
-  ee-database pair                               Pair via the browser (recommended)
-  ee-database pair <refresh-token>               Pair with a token from the Databases page
-  ee-database run --dsn DSN                      Connect and apply deltas (default)
-  ee-database run --all                          Sync every paired database (saved DSNs)
-  ee-database host pair --dsn DSN <token>
-                                                 Pair this machine as a managed sync host
-                                                 (one pairing and one database type per
-                                                 server; repeatable against several
-                                                 backends)
-  ee-database host run [--verbose]               Auto-claim, provision and sync every
-                                                 database sync assigned to this host,
-                                                 on every paired server (--server URL
-                                                 to run a single pairing)
-  ee-database status                             Show pairing state (all profiles)
-  ee-database disconnect                         Forget one pairing's local credentials
-  ee-database version                            Print version
-
-Pair flags (pair / host pair):
-  --server URL       Entity Enricher server to pair with
-                     (default https://entityenricher.ai)
-
-Selection flags (run / status / disconnect):
-  --database NAME|ID Select a pairing when several databases are paired.
-                     Without it, one pairing is implicit, several prompt on a
-                     terminal and fail with the list otherwise.
-
-Run flags:
-  --dsn DSN          Target database connection string. Its form follows the
-                     database type of the sync (postgres | sqlserver):
-                       postgres://user:pass@localhost:5432/mydb
-                       sqlserver://user:pass@localhost:1433?database=mydb
-                     With no DSN at all, run asks on a terminal for its
-                     parts (host, port, user, password, database) and
-                     offers to save the DSN they make.
-  --save-dsn         Store the DSN in the profile dir (mode 0600) for later
-                     runs, once the connection succeeds
-  --skip-bootstrap   Skip the initial snapshot apply on first run
-  --create-missing   Create the target database first when it does not exist.
-                     Uses the DSN's own credentials, which then need the
-                     server-level create right (PostgreSQL: CREATEDB, through
-                     the 'postgres' maintenance database; SQL Server: CREATE
-                     ANY DATABASE, through master).
-  --admin-dsn DSN    Optional admin connection for --create-missing: also
-                     creates the target DSN's login (with its password) when
-                     missing, and gives it the new database. The target DSN
-                     then needs no create rights of its own.
-  --all              Run every paired database concurrently. Each profile must
-                     have a saved DSN (--dsn/--save-dsn are rejected).
-  --verbose          Log every delta's write shape (per-table upserts, prunes,
-                     DDL) and how long it took; 'host run' takes it too.
-                     Without it each applied window still reports its
-                     per-table shape on one line.
-  --queries MODE     What the Entity Enricher interface may do with this
-                     replica (default write); 'host run' takes it too:
-                       off    answer no query
-                       read   run the server's queries; offer no write feature
-                       write  run them, and the interface may offer write
-                              features (those arrive as ordinary deltas)
-                     A query is read-only in every mode. PostgreSQL runs it in
-                     a read-only transaction; SQL Server has none, so a query
-                     naming a statement that writes (INSERT, EXEC, …) is
-                     refused before it runs, and its transaction is always
-                     rolled back.
-
-Environment:
-  EE_DATABASE_DSN    DSN fallback when --dsn is not given (single-database runs)
-`, Version)
 }
 
 // === profile selection =======================================================
@@ -174,14 +88,20 @@ func stdinIsTTY() bool {
 	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
 }
 
-func listProfilesOrExit(stderr io.Writer) ([]config.Profile, int) {
+// listProfilesOrExit returns the paired databases. With none, it names the
+// command to use instead: 'pair', or on a sync host the host's own verb.
+func listProfilesOrExit(verb string, stderr io.Writer) ([]config.Profile, int) {
 	profiles, err := config.ListProfiles()
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return nil, 1
 	}
 	if len(profiles) == 0 {
-		fmt.Fprintln(stderr, "ee-database is not paired on this machine.")
+		if hosts, err := config.LoadHosts(); err == nil && len(hosts) > 0 {
+			fmt.Fprintf(stderr, "This machine is paired as a sync host: use 'ee-database host %s'.\n", verb)
+			return nil, 1
+		}
+		fmt.Fprintln(stderr, "No database is paired on this machine.")
 		fmt.Fprintln(stderr, "Run 'ee-database pair' first.")
 		return nil, 1
 	}
@@ -189,11 +109,7 @@ func listProfilesOrExit(stderr io.Writer) ([]config.Profile, int) {
 }
 
 func describeProfile(p config.Profile) string {
-	dialect := p.Config.Dialect
-	if driver, err := apply.For(dialect); err == nil {
-		dialect = driver.Dialect()
-	}
-	return fmt.Sprintf("%s (%s) @ %s", p.Label(), dialect, p.Config.ServerURL)
+	return fmt.Sprintf("%s (%s) @ %s", p.Label(), dialectLabel(p.Config.Dialect), p.Config.ServerURL)
 }
 
 // newAuthClient builds the REST client for one server, identified as this
@@ -202,7 +118,7 @@ func newAuthClient(serverURL string) *auth.Client {
 	return auth.New(serverURL, eesync.Agent)
 }
 
-// matchProfile resolves a --database value: exact id first, then
+// matchProfile resolves a DATABASE argument: exact id first, then
 // case-insensitive name.
 func matchProfile(profiles []config.Profile, sel string) (config.Profile, error) {
 	for _, p := range profiles {
@@ -237,7 +153,7 @@ func profileListing(profiles []config.Profile) string {
 	return b.String()
 }
 
-// selectProfile picks one pairing: explicit --database value, implicit single
+// selectProfile picks one pairing: explicit DATABASE argument, implicit single
 // profile, interactive prompt on a TTY, or an error listing the choices.
 func selectProfile(profiles []config.Profile, sel string, stdout io.Writer) (config.Profile, error) {
 	if sel != "" {
@@ -248,7 +164,7 @@ func selectProfile(profiles []config.Profile, sel string, stdout io.Writer) (con
 	}
 	if !stdinIsTTY() {
 		return config.Profile{}, fmt.Errorf(
-			"several databases are paired — pass --database NAME|ID\n%s", profileListing(profiles))
+			"several databases are paired — add the name or the id of one\n%s", profileListing(profiles))
 	}
 	return promptProfile(profiles, stdout)
 }
@@ -400,14 +316,12 @@ func promptConnect(t *target, createMissing bool, adminDSN string, stdout io.Wri
 		db, p, err := connectTarget(context.Background(), t, createMissing, adminDSN, stdout)
 		if err == nil {
 			fmt.Fprintln(stdout, "✓ Connected.")
-			if !t.saveDSN {
-				answer, err := promptLine(stdout, "Save this DSN for later runs? [Y/n]: ")
-				if err != nil {
-					db.Close()
-					return nil, fmt.Errorf("read answer: %w", err)
-				}
-				t.saveDSN = answer == "" || strings.HasPrefix(strings.ToLower(answer), "y")
+			answer, err := promptLine(stdout, "Save this connection for later runs? [Y/n]: ")
+			if err != nil {
+				db.Close()
+				return nil, fmt.Errorf("read answer: %w", err)
 			}
+			t.saveDSN = answer == "" || strings.HasPrefix(strings.ToLower(answer), "y")
 			return db, nil
 		}
 		fmt.Fprintf(stdout, "✗ %v\n", err)
@@ -415,7 +329,7 @@ func promptConnect(t *target, createMissing bool, adminDSN string, stdout io.Wri
 	}
 }
 
-// connectTarget opens the target (creating it first with --create-missing)
+// connectTarget opens the target (creating it first when createMissing)
 // and pings it. A failure is explained in words and reports the connection
 // parameter it points at.
 func connectTarget(ctx context.Context, t *target, createMissing bool, adminDSN string, stdout io.Writer) (*sql.DB, apply.ConnectProblem, error) {
@@ -423,7 +337,7 @@ func connectTarget(ctx context.Context, t *target, createMissing bool, adminDSN 
 		ensured, err := t.driver.EnsureDatabase(ctx, t.dsn, adminDSN)
 		if err != nil {
 			problem, why := apply.DiagnoseConnect(t.driver, err)
-			return nil, problem, fmt.Errorf("create-missing: %s", why)
+			return nil, problem, fmt.Errorf("cannot create the target database: %s", why)
 		}
 		if ensured.LoginCreated {
 			fmt.Fprintf(stdout, "✓ Created login for %s\n", targetLabel(t))
@@ -449,21 +363,17 @@ func connectTarget(ctx context.Context, t *target, createMissing bool, adminDSN 
 // === pair ====================================================================
 
 func cmdPair(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	server := fs.String("server", defaultServerURL, "Server base URL")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	fs := newFlagSet("pair")
+	server := fs.String("server", defaultServerURL, "")
+	tokens, code := parseArgs(fs, args, 1, "takes one token at most", stdout, stderr)
+	if code >= 0 {
+		return code
 	}
 	c := newAuthClient(strings.TrimSpace(*server))
-	if fs.NArg() == 0 {
+	if len(tokens) == 0 {
 		return runDeviceCodePair(c, stdout, stderr)
 	}
-	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "pair: too many arguments")
-		return 2
-	}
-	return runManualPair(c, fs.Arg(0), stdout, stderr)
+	return runManualPair(c, tokens[0], stdout, stderr)
 }
 
 func runManualPair(c *auth.Client, refreshToken string, stdout, stderr io.Writer) int {
@@ -606,7 +516,7 @@ func persistPairing(
 	dir, _ := config.ProfileDir(key)
 	fmt.Fprintf(stdout, "✓ Paired with %s\n", c.BaseURL)
 	if databaseName != "" {
-		fmt.Fprintf(stdout, "  Database: %s (%s)\n", databaseName, dialect)
+		fmt.Fprintf(stdout, "  Database: %s (%s)\n", databaseName, dialectLabel(dialect))
 	}
 	if retargeted {
 		next := "Pass the new database's --dsn on the next run."
@@ -617,22 +527,40 @@ func persistPairing(
 			databaseName, dialectLabel(dialect), next)
 	}
 	fmt.Fprintf(stdout, "  Credentials stored in %s\n", dir)
-	runHint := "ee-database run --dsn <your-dsn>"
-	if databaseID != "" {
-		runHint = "ee-database run --database " + databaseID + " --dsn <your-dsn>"
-	}
-	fmt.Fprintf(stdout, "  Run '%s' to start syncing.\n", runHint)
+	fmt.Fprintf(stdout, "  To start syncing, run:  %s\n", runCommand(key, databaseName))
 	return 0
 }
 
-// === status / disconnect =====================================================
+// plainName is a database name that can be typed back between double quotes,
+// in any shell, and is not read as an option.
+var plainName = regexp.MustCompile(`^[\p{L}\p{N}_][\p{L}\p{N}_ .-]*$`)
 
+// runCommand is the command that syncs one pairing: by name, or by id when the
+// name is shared with another pairing or cannot be typed back safely.
+func runCommand(key, name string) string {
+	if !plainName.MatchString(name) {
+		return "ee-database run " + key
+	}
+	if profiles, err := config.ListProfiles(); err == nil {
+		if p, err := matchProfile(profiles, name); err != nil || p.Key != key {
+			return "ee-database run " + key
+		}
+	}
+	if strings.Contains(name, " ") {
+		name = `"` + name + `"`
+	}
+	return "ee-database run " + name
+}
+
+// === status / unpair =========================================================
+
+// cmdStatus shows everything paired on this machine: the databases, then the
+// sync host pairings.
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	database := fs.String("database", "", "Show one pairing (name or id)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	fs := newFlagSet("status")
+	databases, code := parseArgs(fs, args, 1, oneDatabase, stdout, stderr)
+	if code >= 0 {
+		return code
 	}
 
 	profiles, err := config.ListProfiles()
@@ -640,55 +568,84 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "status: %v\n", err)
 		return 1
 	}
-	if len(profiles) == 0 {
-		fmt.Fprintln(stdout, "Not paired. Run 'ee-database pair' to pair this machine.")
-		return 0
-	}
-	if *database != "" {
-		p, err := matchProfile(profiles, *database)
+	var hosts []*config.HostPairing
+	if sel := databaseArg(databases); sel != "" {
+		p, err := matchProfile(profiles, sel)
 		if err != nil {
 			fmt.Fprintf(stderr, "status: %v\n", err)
 			return 1
 		}
 		profiles = []config.Profile{p}
+	} else if hosts, err = config.LoadHosts(); err != nil {
+		fmt.Fprintf(stderr, "status: %v\n", err)
+		return 1
 	}
-	fmt.Fprintf(stdout, "ee-database %s — %d paired database(s)\n", Version, len(profiles))
+
+	fmt.Fprintf(stdout, "ee-database %s\n", Version)
+	if len(profiles) == 0 && len(hosts) == 0 {
+		fmt.Fprintln(stdout, "Nothing is paired on this machine. Run 'ee-database pair' first.")
+		return 0
+	}
 	for _, p := range profiles {
-		_, refresh, _ := config.LoadProfile(p.Key)
 		dir, _ := config.ProfileDir(p.Key)
-		fmt.Fprintf(stdout, "\n%s\n", describeProfile(p))
-		fmt.Fprintf(stdout, "  profile dir   %s\n", dir)
-		fmt.Fprintf(stdout, "  bootstrapped  %v\n", p.Config.Bootstrapped)
-		fmt.Fprintf(stdout, "  dsn saved     %v\n", config.LoadProfileDSN(p.Key) != "")
-		fmt.Fprintf(stdout, "  token len     %d (hidden)\n", len(refresh))
+		fmt.Fprintf(stdout, "\nDatabase %s\n", describeProfile(p))
+		fmt.Fprintf(stdout, "  sync          %s\n", runState(config.ProfileRunning(p.Key)))
+		fmt.Fprintf(stdout, "  connection    %s\n", either(config.LoadProfileDSN(p.Key) != "", "saved", "not saved"))
+		fmt.Fprintf(stdout, "  initial copy  %s\n", either(p.Config.Bootstrapped, "done", "not done yet"))
+		fmt.Fprintf(stdout, "  id            %s\n", p.Key)
+		fmt.Fprintf(stdout, "  files         %s\n", dir)
+	}
+	for _, h := range hosts {
+		dir, _ := config.HostPairingDir(h.Config.ServerURL)
+		fmt.Fprintf(stdout, "\nSync host %s (%s) @ %s\n",
+			h.Config.HostName, dialectLabel(h.Config.Dialect), h.Config.ServerURL)
+		fmt.Fprintf(stdout, "  host run      %s\n", runState(config.HostRunning(h.Config.ServerURL)))
+		fmt.Fprintf(stdout, "  admin DSN     %s\n", either(h.AdminDSN != "", "saved", "none"))
+		if len(h.Config.DatabaseNames) > 0 {
+			fmt.Fprintf(stdout, "  name overrides %v\n", h.Config.DatabaseNames)
+		}
+		fmt.Fprintf(stdout, "  files         %s\n", dir)
 	}
 	return 0
 }
 
-func cmdDisconnect(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	database := fs.String("database", "", "Pairing to forget (name or id)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func either(condition bool, yes, no string) string {
+	if condition {
+		return yes
 	}
+	return no
+}
 
-	profiles, code := listProfilesOrExit(stderr)
+func runState(running bool, err error) string {
+	if err != nil {
+		return fmt.Sprintf("unknown (%v)", err)
+	}
+	return either(running, "running", "stopped")
+}
+
+func cmdUnpair(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("unpair")
+	databases, code := parseArgs(fs, args, 1, oneDatabase, stdout, stderr)
 	if code >= 0 {
 		return code
 	}
-	p, err := selectProfile(profiles, *database, stdout)
+
+	profiles, code := listProfilesOrExit("unpair", stderr)
+	if code >= 0 {
+		return code
+	}
+	p, err := selectProfile(profiles, databaseArg(databases), stdout)
 	if err != nil {
-		fmt.Fprintf(stderr, "disconnect: %v\n", err)
+		fmt.Fprintf(stderr, "unpair: %v\n", err)
 		return 1
 	}
 	if err := config.ClearProfile(p.Key); err != nil {
-		fmt.Fprintf(stderr, "disconnect: %v\n", err)
+		fmt.Fprintf(stderr, "unpair: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "✓ Local credentials for %s removed.\n", p.Label())
-	fmt.Fprintln(stdout, "  Note: revoke the credential on the Databases page to fully disable")
-	fmt.Fprintln(stdout, "  this machine's access. 'disconnect' only forgets local state.")
+	fmt.Fprintf(stdout, "✓ %s is no longer paired on this machine.\n", p.Label())
+	fmt.Fprintln(stdout, "  Its database is not touched. To cut this machine's access, also revoke the")
+	fmt.Fprintln(stdout, "  client on the Database Sync page.")
 	return 0
 }
 
@@ -713,11 +670,12 @@ type target struct {
 	limitsShown string
 	// verbose adds the per-delta write shape and timing to this target's log.
 	verbose bool
-	// queries is the --queries mode, announced in the hello and applied to
+	// queries is the --app-access mode, announced in the hello and applied to
 	// the server's query frames.
 	queries query.Mode
-	// saveDSN stores dsn in the profile once the target answers, so a DSN
-	// that does not connect is never kept.
+	// saveDSN stores dsn (given with --dsn, or typed and agreed to) in the
+	// profile once the target answers: a DSN that does not connect is never
+	// kept.
 	saveDSN bool
 	// askDSN: no DSN was given or saved, so the run asks for its parameters.
 	askDSN bool
@@ -739,51 +697,43 @@ func newTarget(key string, cfg *config.Config, refresh, dsn string, verbose bool
 
 // cmdRun runs the apply loop(s) until interrupted.
 func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	dsnFlag := fs.String("dsn", "", "Target database connection string")
-	saveDSN := fs.Bool("save-dsn", false, "Store the DSN (mode 0600) for later runs")
-	skipBootstrap := fs.Bool("skip-bootstrap", false, "Skip the initial snapshot apply")
-	createMissing := fs.Bool("create-missing", false, "Create the target database when it does not exist")
-	adminDSN := fs.String("admin-dsn", "", "Admin connection used by --create-missing to bootstrap the target login and database")
-	database := fs.String("database", "", "Pairing to run (name or id)")
-	all := fs.Bool("all", false, "Run every paired database concurrently")
-	verbose := fs.Bool("verbose", false, "Log each delta's write shape and timing")
-	queriesFlag := fs.String("queries", string(query.Write), "Server queries on the replica: off, read or write")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	fs := newFlagSet("run")
+	dsnFlag := fs.String("dsn", "", "")
+	skipBootstrap := fs.Bool("skip-bootstrap", false, "")
+	createMissing := fs.Bool("create-missing", false, "")
+	adminDSN := fs.String("admin-dsn", "", "")
+	all := fs.Bool("all", false, "")
+	verbose := fs.Bool("verbose", false, "")
+	appAccess := fs.String("app-access", string(query.Write), "")
+	databases, code := parseArgs(fs, args, 1, oneDatabase, stdout, stderr)
+	if code >= 0 {
+		return code
 	}
-	queries, err := query.ParseMode(*queriesFlag)
+	queries, err := query.ParseMode(*appAccess)
 	if err != nil {
-		fmt.Fprintf(stderr, "run: --queries: %v\n", err)
-		return 2
+		return usageError(fs, stderr, fmt.Sprintf("--app-access: %v", err))
 	}
-	if *adminDSN != "" && !*createMissing {
-		fmt.Fprintln(stderr, "run: --admin-dsn only applies with --create-missing")
-		return 2
+	if *all && len(databases) > 0 {
+		return usageError(fs, stderr, "--all syncs every database: name none")
 	}
+	if *all && *dsnFlag != "" {
+		return usageError(fs, stderr, "--dsn names one database: it cannot be used with --all")
+	}
+	// The admin connection has no other use than creating what is missing.
+	create := *createMissing || *adminDSN != ""
 
-	profiles, code := listProfilesOrExit(stderr)
+	profiles, code := listProfilesOrExit("run", stderr)
 	if code >= 0 {
 		return code
 	}
 
 	var targets []*target
 	if *all {
-		if *dsnFlag != "" || *saveDSN {
-			fmt.Fprintln(stderr, "run: --dsn/--save-dsn cannot be combined with --all;")
-			fmt.Fprintln(stderr, "save each DSN once with 'run --database <x> --dsn <dsn> --save-dsn'.")
-			return 2
-		}
-		if *database != "" {
-			fmt.Fprintln(stderr, "run: --database cannot be combined with --all")
-			return 2
-		}
 		var missing []string
 		for _, p := range profiles {
 			dsn := config.LoadProfileDSN(p.Key)
 			if dsn == "" {
-				missing = append(missing, p.Label())
+				missing = append(missing, runCommand(p.Key, p.Config.DatabaseName))
 				continue
 			}
 			_, refresh, err := config.LoadProfile(p.Key)
@@ -799,12 +749,14 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 			targets = append(targets, t)
 		}
 		if len(missing) > 0 {
-			fmt.Fprintf(stderr, "run: no saved DSN for: %s\n", strings.Join(missing, ", "))
-			fmt.Fprintln(stderr, "Save each once with 'run --database <x> --dsn <dsn> --save-dsn'.")
+			fmt.Fprintln(stderr, "run: --all needs a saved connection for every database. Run each of these once:")
+			for _, command := range missing {
+				fmt.Fprintf(stderr, "  %s\n", command)
+			}
 			return 2
 		}
 	} else {
-		p, err := selectProfile(profiles, *database, stdout)
+		p, err := selectProfile(profiles, databaseArg(databases), stdout)
 		if err != nil {
 			fmt.Fprintf(stderr, "run: %v\n", err)
 			return 1
@@ -826,10 +778,10 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 			fmt.Fprintf(stderr, "run: %s: %v\n", p.Label(), err)
 			return 1
 		}
-		t.saveDSN = *saveDSN
+		t.saveDSN = strings.TrimSpace(*dsnFlag) != ""
 		if t.dsn == "" {
 			if !stdinIsTTY() {
-				fmt.Fprintf(stderr, "run: no DSN for %s. Pass --dsn (with --save-dsn to keep it) or set EE_DATABASE_DSN.\n", p.Label())
+				fmt.Fprintf(stderr, "run: no saved connection for %s. Pass --dsn or set EE_DATABASE_DSN.\n", p.Label())
 				fmt.Fprintf(stderr, "  Example: %s\n", exampleDSN(t.driver))
 				return 2
 			}
@@ -856,7 +808,7 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 		if !t.askDSN {
 			continue
 		}
-		db, err := promptConnect(t, *createMissing, *adminDSN, stdout)
+		db, err := promptConnect(t, create, *adminDSN, stdout)
 		if err != nil {
 			fmt.Fprintf(stderr, "run: %s: %v\n", targetLabel(t), err)
 			return 1
@@ -876,7 +828,7 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 			_ = config.SaveProfileConfig(t.key, t.cfg)
 		}
 		if dbs[i] == nil {
-			db, _, err := connectTarget(ctx, t, *createMissing, *adminDSN, stdout)
+			db, _, err := connectTarget(ctx, t, create, *adminDSN, stdout)
 			if err != nil {
 				fmt.Fprintf(stderr, "run: %s: %v\n", targetLabel(t), err)
 				return 1
@@ -885,12 +837,13 @@ func cmdRun(args []string, stdout, stderr io.Writer, logger *log.Logger) int {
 			dbs[i] = db
 		}
 		db := dbs[i]
-		if t.saveDSN {
+		if t.saveDSN && config.LoadProfileDSN(t.key) != t.dsn {
 			if err := config.SaveProfileDSN(t.key, t.dsn); err != nil {
-				fmt.Fprintf(stderr, "run: %s: save dsn: %v\n", targetLabel(t), err)
-				return 1
+				// The sync itself does not need it.
+				fmt.Fprintf(stderr, "run: %s: the connection could not be saved: %v\n", targetLabel(t), err)
+			} else {
+				fmt.Fprintf(stdout, "✓ Connection of %s saved on this machine: later runs need no --dsn.\n", targetLabel(t))
 			}
-			fmt.Fprintf(stdout, "✓ DSN saved for %s; later runs use it.\n", targetLabel(t))
 		}
 		// Provisioning-rights self-check: printed here, reported to the server
 		// on every connect so the Sync client card shows gaps before a publish

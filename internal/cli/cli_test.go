@@ -127,7 +127,7 @@ func TestDescribeProfileNamesTheDialect(t *testing.T) {
 	}
 	// A profile paired before the server reported its dialect is PostgreSQL.
 	for _, dialect := range []string{"", "postgres"} {
-		if got := describe(dialect); got != "Films (postgres) @ https://ee.example" {
+		if got := describe(dialect); got != "Films (PostgreSQL) @ https://ee.example" {
 			t.Errorf("dialect %q described as %q", dialect, got)
 		}
 	}
@@ -147,23 +147,25 @@ func TestNewTargetRefusesAnUnsupportedDialect(t *testing.T) {
 	}
 }
 
-// --queries takes off, read or write; anything else stops run and host run
+// --app-access takes off, read or write; anything else stops run and host run
 // before a profile or a pairing is read.
-func TestQueriesFlagIsValidated(t *testing.T) {
+func TestAppAccessIsValidated(t *testing.T) {
 	for _, tc := range []struct {
 		run  func(args []string, stdout, stderr io.Writer) int
 		want string
 	}{
 		{func(args []string, stdout, stderr io.Writer) int {
 			return cmdRun(args, stdout, stderr, log.New(io.Discard, "", 0))
-		}, "run: --queries: \"sometimes\" is not a mode: off, read or write\n"},
+		}, "run: --app-access: \"sometimes\" is not a mode: off, read or write\n" +
+			"Run 'ee-database run --help' to see its options.\n"},
 		{func(args []string, stdout, stderr io.Writer) int {
 			return cmdHostRun(args, stdout, stderr, log.New(io.Discard, "", 0))
-		}, "host run: --queries: \"sometimes\" is not a mode: off, read or write\n"},
+		}, "host run: --app-access: \"sometimes\" is not a mode: off, read or write\n" +
+			"Run 'ee-database host run --help' to see its options.\n"},
 	} {
 		isolateConfig(t)
 		var stdout, stderr bytes.Buffer
-		if code := tc.run([]string{"--queries", "sometimes"}, &stdout, &stderr); code != 2 || stderr.String() != tc.want {
+		if code := tc.run([]string{"--app-access", "sometimes"}, &stdout, &stderr); code != 2 || stderr.String() != tc.want {
 			t.Errorf("exit %d, stderr %q, want 2 and %q", code, stderr.String(), tc.want)
 		}
 	}
@@ -569,7 +571,7 @@ func TestPreflightAfterCreatingTheDatabase(t *testing.T) {
 			wantLines := func(stdout, database string) {
 				t.Helper()
 				created, preflight, found := strings.Cut(stdout, "Preflight Films: ")
-				if !found || !strings.HasSuffix(created, "✓ Created database "+database+" for Films\n") {
+				if !found || !strings.Contains(created, "✓ Created database "+database+" for Films\n") {
 					t.Fatalf("stdout = %q", stdout)
 				}
 				preflight, _, _ = strings.Cut(preflight, " — ")
@@ -580,7 +582,7 @@ func TestPreflightAfterCreatingTheDatabase(t *testing.T) {
 				}
 			}
 
-			t.Run("run --create-missing", func(t *testing.T) {
+			t.Run("run --admin-dsn", func(t *testing.T) {
 				isolateConfig(t)
 				// The revoked credential ends the sync loop by itself.
 				serverURL := fakeServer(t, map[string]func() (int, string){"exchange": revoked})
@@ -594,7 +596,7 @@ func TestPreflightAfterCreatingTheDatabase(t *testing.T) {
 					t.Fatal(err)
 				}
 				var stdout, stderr bytes.Buffer
-				cmdRun([]string{"--dsn", dsn, "--create-missing", "--admin-dsn", adminDSN},
+				cmdRun([]string{"--dsn", dsn, "--admin-dsn", adminDSN},
 					&stdout, &stderr, log.New(io.Discard, "", 0))
 				if stdout.Len() == 0 {
 					t.Fatalf("nothing printed; stderr: %s", stderr.String())

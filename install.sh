@@ -203,10 +203,9 @@ fi
 
 echo
 echo "Next steps:"
-echo "  1. Register a database in the Entity Enricher UI."
-echo "     (Databases page → Sync client → Pair a client)"
-echo "  2. Copy the pairing command shown there and run it here."
-echo "  3. Run:  ee-database run --dsn <target-database-dsn> --save-dsn --create-missing"
+echo "  1. Create a database sync on the Database Sync page of Entity Enricher."
+echo "  2. Pair this machine with it:  ee-database pair"
+echo "  3. Start syncing:              ee-database run"
 if [ "$NEEDS_SHELL_RELOAD" = "1" ]; then
   echo
   echo "⚠  Open a new terminal (or 'source $RC_FILE') so the updated PATH"

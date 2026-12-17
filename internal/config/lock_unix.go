@@ -23,20 +23,10 @@ func lockDir(dir string) (func(), error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, fmt.Errorf(
-			"another ee-database process is already running this sync")
+		return nil, errRunning
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
-}
-
-// LockProfile locks one paired database's profile directory.
-func LockProfile(key string) (func(), error) {
-	p, err := ProfileDir(key)
-	if err != nil {
-		return nil, err
-	}
-	return lockDir(p)
 }
